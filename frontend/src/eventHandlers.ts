@@ -9,7 +9,7 @@
  */
 
 import type { Dispatch } from 'react';
-import type { Message, ToolCallInfo } from './types';
+import type { Message, ToolCallInfo, TimelineEvent, PersistedTimelineEvent, WorkflowPlan, WorkflowTaskProgress, WorkflowTaskResult, WorkflowReviewResult, WorkflowCompleted } from './types';
 import type { Action, SessionState } from './SessionContext';
 import type { EventMap, EventType } from './generated/events';
 
@@ -26,6 +26,17 @@ function addSystemMessage(dispatch: Dispatch<Action>, content: string): void {
       id: generateId(),
       role: 'system',
       content,
+      timestamp: Date.now(),
+    },
+  });
+}
+
+function addTimelineEvent(dispatch: Dispatch<Action>, event: Omit<TimelineEvent, 'id' | 'timestamp'>): void {
+  dispatch({
+    type: 'ADD_TIMELINE_EVENT',
+    event: {
+      ...event,
+      id: generateId(),
       timestamp: Date.now(),
     },
   });
@@ -80,6 +91,31 @@ const onSessionReady: Handler<'session.ready'> = (ctx, p) => {
   ctx.dispatch({ type: 'SET_PROCESSING', isProcessing: false });
   ctx.wsSend({ type: 'session.list' });
 
+  // 从持久化事件恢复 timeline
+  const persisted = (p as unknown as { timeline_events?: PersistedTimelineEvent[] }).timeline_events;
+  if (persisted && persisted.length > 0) {
+    const restored: TimelineEvent[] = persisted.map((e) => {
+      const pl = e.payload || {};
+      return {
+        id: generateId(),
+        type: e.type,
+        agent_id: pl.agent_id ?? pl.parent_agent_id ?? '',
+        agent_name: pl.agent_name ?? pl.parent_agent_id ?? '',
+        agent_color: pl.color,
+        role: pl.role,
+        parent_agent_id: pl.parent_agent_id,
+        task: pl.task,
+        text: pl.text ?? pl.merged_text,
+        error: pl.error,
+        timed_out: pl.timed_out,
+        timestamp: (e.timestamp ?? Date.now()) * 1000,
+      };
+    });
+    ctx.dispatch({ type: 'SET_TIMELINE_EVENTS', events: restored });
+  } else {
+    ctx.dispatch({ type: 'CLEAR_TIMELINE' });
+  }
+
   // 持久化 recent projects
   if (p.work_dir) {
     try {
@@ -103,7 +139,9 @@ const onSessionTitleUpdated: Handler<'session.title.updated'> = (ctx, p) => {
 
 const onAgentStatus: Handler<'agent.status'> = (ctx, p) => {
   ctx.dispatch({ type: 'SET_PHASE', phase: p.phase as SessionState['phase'] });
-  if (p.phase === 'ready') {
+  // Phases where agent/workflow is idle or paused waiting for user input
+  const idlePhases = ['ready', 'completed', 'error', 'init', 'plan_review', 'code_review', 'feedback'];
+  if (idlePhases.includes(p.phase)) {
     ctx.dispatch({ type: 'SET_PROCESSING', isProcessing: false });
     ctx.dispatch({ type: 'SET_STREAMING_ID', messageId: null });
   } else {
@@ -121,6 +159,14 @@ const onAgentStarted: Handler<'agent.started'> = (ctx, p) => {
       color: p.color,
       status: 'running',
     },
+  });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'agent.started',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    agent_color: p.color,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id ?? undefined,
   });
 };
 
@@ -163,6 +209,13 @@ const onAgentThinking: Handler<'agent.thinking'> = (ctx, p) => {
 
 const onAgentCompleted: Handler<'agent.completed'> = (ctx, p) => {
   ctx.dispatch({ type: 'AGENT_COMPLETED', agentId: p.agent_id });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'agent.completed',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id ?? undefined,
+  });
 };
 
 // ─── 工具调用 ───
@@ -233,42 +286,88 @@ const onFilesChanged: Handler<'files.changed'> = (ctx, p) => {
 // ─── 并行研究 ───
 
 const onResearchStarted: Handler<'research.started'> = (ctx, p) => {
-  addSystemMessage(ctx.dispatch, `Researcher ${p.agent_name} 开始研究：${p.task}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'research.started',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+  });
 };
 
 const onResearchResult: Handler<'research.result'> = (ctx, p) => {
-  const text = p.text?.trim() || '(无文本结果)';
-  addSystemMessage(ctx.dispatch, `Researcher ${p.agent_name} 返回结果：\n\n${text}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'research.result',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+    text: p.text,
+    timed_out: p.timed_out,
+  });
 };
 
 const onResearchFailed: Handler<'research.failed'> = (ctx, p) => {
-  const reason = p.timed_out ? '超时' : (p.error || '未知错误');
-  addSystemMessage(ctx.dispatch, `Researcher ${p.agent_name} 失败：${reason}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'research.failed',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+    error: p.error ?? undefined,
+    timed_out: p.timed_out,
+  });
 };
 
 const onResearchCompleted: Handler<'research.completed'> = (ctx, p) => {
-  const status = [
-    `完成 ${p.result_count} 个 researcher`,
-    p.successful_sources.length ? `成功：${p.successful_sources.join(', ')}` : '',
-    p.timed_out_sources.length ? `超时：${p.timed_out_sources.join(', ')}` : '',
-    p.errored_sources.length ? `异常：${p.errored_sources.join(', ')}` : '',
-  ].filter(Boolean).join('；');
-  addSystemMessage(ctx.dispatch, `并行研究完成：${status}\n\n${p.merged_text}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'research.completed',
+    agent_id: p.parent_agent_id,
+    agent_name: p.parent_agent_id,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+    text: `成功: ${p.successful_sources.join(', ') || '无'} | 超时: ${p.timed_out_sources.join(', ') || '无'} | 异常: ${p.errored_sources.join(', ') || '无'}\n\n${p.merged_text}`,
+  });
 };
 
 // ─── Handoff ───
 
 const onHandoffStarted: Handler<'handoff.started'> = (ctx, p) => {
-  addSystemMessage(ctx.dispatch, `${p.agent_name} 开始执行 handoff：${p.task}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'handoff.started',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+  });
 };
 
 const onHandoffCompleted: Handler<'handoff.completed'> = (ctx, p) => {
-  const text = p.text?.trim() || '(无文本结果)';
-  addSystemMessage(ctx.dispatch, `${p.agent_name} 完成 handoff：\n\n${text}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'handoff.completed',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+    text: p.text,
+  });
 };
 
 const onHandoffFailed: Handler<'handoff.failed'> = (ctx, p) => {
-  addSystemMessage(ctx.dispatch, `${p.agent_name} handoff 失败：${p.error || '未知错误'}`);
+  addTimelineEvent(ctx.dispatch, {
+    type: 'handoff.failed',
+    agent_id: p.agent_id,
+    agent_name: p.agent_name,
+    role: p.role,
+    parent_agent_id: p.parent_agent_id,
+    task: p.task,
+    error: p.error,
+  });
 };
 
 // ─── 审批 ───
@@ -308,6 +407,111 @@ const onBrowseDirectoryResult: Handler<'browse.directory_result'> = (_ctx, _p) =
   // 保留 handler 以满足类型完整性
 };
 
+// ─── 工作流引擎 ───
+
+const onWorkflowPlanShown: Handler<'workflow.plan_shown'> = (ctx, p) => {
+  const plan: WorkflowPlan = {
+    overview: p.overview,
+    tasks: (p.tasks as unknown as WorkflowPlan['tasks']) || [],
+    risks: p.risks || [],
+    total_count: p.total_count,
+  };
+  ctx.dispatch({ type: 'SET_WORKFLOW_PLAN', plan });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'workflow.plan_shown',
+    agent_id: 'planner',
+    agent_name: '方案规划师',
+    agent_color: '#4a9eff',
+    role: 'planner',
+    task: plan.overview,
+    workflow_plan: plan,
+  });
+};
+
+const onWorkflowTaskStarted: Handler<'workflow.task_started'> = (ctx, p) => {
+  const progress: WorkflowTaskProgress = {
+    task_id: p.task_id,
+    title: p.title,
+    description: p.description,
+    task_index: p.task_index,
+    total_count: p.total_count,
+    retry_count: p.retry_count,
+  };
+  ctx.dispatch({ type: 'SET_WORKFLOW_TASK_PROGRESS', progress });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'workflow.task_started',
+    agent_id: 'coder',
+    agent_name: '编码专家',
+    agent_color: '#4caf50',
+    role: 'coder',
+    task: `${p.title}（任务 ${p.task_index}/${p.total_count}${p.retry_count > 0 ? `，重试第${p.retry_count}次` : ''}）`,
+    workflow_task_progress: progress,
+  });
+};
+
+const onWorkflowTaskCompleted: Handler<'workflow.task_completed'> = (ctx, p) => {
+  const result: WorkflowTaskResult = {
+    task_id: p.task_id,
+    title: p.title,
+    status: p.status as 'done' | 'skipped',
+    files_changed: p.files_changed,
+    completed_count: p.completed_count,
+    total_count: p.total_count,
+  };
+  ctx.dispatch({ type: 'SET_WORKFLOW_TASK_RESULT', result });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'workflow.task_completed',
+    agent_id: 'workflow',
+    agent_name: p.status === 'skipped' ? '已跳过' : '已完成',
+    agent_color: p.status === 'skipped' ? '#ff9800' : '#4caf50',
+    task: `${p.title}（${p.completed_count}/${p.total_count}）`,
+    workflow_task_result: result,
+  });
+};
+
+const onWorkflowReviewResult: Handler<'workflow.review_result'> = (ctx, p) => {
+  const review: WorkflowReviewResult = {
+    task_id: p.task_id,
+    verdict: p.verdict as 'approved' | 'needs_changes' | 'rejected',
+    summary: p.summary,
+    should_retry: p.should_retry,
+    retry_count: p.retry_count,
+  };
+  ctx.dispatch({ type: 'SET_WORKFLOW_REVIEW', review });
+  const colorMap: Record<string, string> = {
+    approved: '#4caf50',
+    needs_changes: '#ff9800',
+    rejected: '#f44336',
+  };
+  addTimelineEvent(ctx.dispatch, {
+    type: 'workflow.review_result',
+    agent_id: 'reviewer',
+    agent_name: '代码审查员',
+    agent_color: colorMap[review.verdict] || '#ffc107',
+    role: 'reviewer',
+    task: review.summary,
+    workflow_review: review,
+  });
+};
+
+const onWorkflowCompleted: Handler<'workflow.completed'> = (ctx, p) => {
+  const completed: WorkflowCompleted = {
+    total_count: p.total_count,
+    completed_count: p.completed_count,
+    skipped_count: p.skipped_count,
+    files_changed: p.files_changed,
+  };
+  ctx.dispatch({ type: 'SET_WORKFLOW_COMPLETED', completed });
+  addTimelineEvent(ctx.dispatch, {
+    type: 'workflow.completed',
+    agent_id: 'workflow',
+    agent_name: '工作流完成',
+    agent_color: '#4caf50',
+    task: `完成 ${p.completed_count}/${p.total_count} 个任务，${p.files_changed} 个文件变更`,
+    workflow_completed: completed,
+  });
+};
+
 // ─── 注册表 ───
 
 /**
@@ -337,6 +541,11 @@ export const eventHandlers: { [K in EventType]: Handler<K> } = {
   'approval.request': onApprovalRequest,
   'error': onError,
   'browse.directory_result': onBrowseDirectoryResult,
+  'workflow.plan_shown': onWorkflowPlanShown,
+  'workflow.task_started': onWorkflowTaskStarted,
+  'workflow.task_completed': onWorkflowTaskCompleted,
+  'workflow.review_result': onWorkflowReviewResult,
+  'workflow.completed': onWorkflowCompleted,
 } as const;
 
 // ─── 注册入口 ───

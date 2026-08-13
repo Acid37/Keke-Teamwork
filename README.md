@@ -1,5 +1,10 @@
 # Keke Teamwork
 
+> ⚠️ **本项目已于 2026-08 归档，停止维护。**
+> 前后端存在未同步、CLI 编排存在已知未修复缺陷，均不再处理；
+> 原定的多 Agent 协作能力由 DeepSeek Harness 原生覆盖，此处仅作存档。
+> 代码与文档均不再更新，请勿基于本仓库继续开发。
+
 > 一个自研的本地多 Agent 协作工作台：用 Web UI 管理项目、会话、模型和自定义 Agent，并通过工具调用帮助你阅读、搜索、修改和运行本地代码。
 
 Keke Teamwork 当前处于 **v0.3 已完成 → v0.4 准备阶段**。核心方向是构建**角色驱动的多 Agent 工作流**（Plan → Code → Review 闭环），而非单纯的工具平台。
@@ -37,7 +42,7 @@ v0.3 已完成：per-agent 细粒度权限、内置四角色体系（planner/cod
 
 ### 计划支持
 
-按阶段推进（详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)）：
+按阶段推进（详见 [`docs/路线图.md`](docs/路线图.md)）：
 
 | 阶段 | 重点 |
 |---|---|
@@ -103,15 +108,36 @@ Base URL: https://api.deepseek.com
 Model: deepseek-v4-flash
 ```
 
-也可以通过环境变量覆盖配置（`CT_API_KEY` / `CT_BASE_URL` / `CT_MODEL` 等），详见 `docs/architecture.md`。
+也可以通过环境变量覆盖配置（`CT_API_KEY` / `CT_BASE_URL` / `CT_MODEL` 等），详见 `docs/架构设计.md`。
 
 ## 使用方式
 
+### Web UI
+
 1. 打开 Web UI。
-2. 点击“打开项目”，选择一个本地代码目录。
+2. 点击"打开项目"，选择一个本地代码目录。
 3. 在聊天框输入开发任务。
 4. 如果 Agent 需要执行命令，确认审批弹窗。
 5. 如果 Agent 修改了文件，查看自动生成的 diff。
+
+### CLI 工作流（v0.4 新增）
+
+通过命令行触发 Plan → Code → Review 自动闭环：
+
+```text
+# 新建工作流
+python -m backend.cli "实现用户登录功能" --work-dir /path/to/project
+python -m backend.cli "修复 bug" --work-dir . --yolo
+python -m backend.cli "重构模块" --work-dir . --no-auto-review
+
+# 列出可恢复的会话
+python -m backend.cli --list-sessions
+
+# 恢复之前的会话（从上次暂停的阶段继续）
+python -m backend.cli --resume cli-1722345678
+```
+
+工作流会在计划产出后暂停，等待用户确认后继续执行编码和审查。每次阶段转换后自动持久化会话状态，支持进程重启后通过 `--resume` 恢复。
 
 ## 三种运行模式
 
@@ -131,12 +157,12 @@ Model: deepseek-v4-flash
 ~/.keke-teamwork
 ```
 
-路线图（分阶段），详见 [`docs/roadmap.md`](docs/roadmap.md)。  
-当前迭代待办，详见
+路线图（分阶段），详见 [`docs/路线图.md`](docs/路线图.md)。  
+当前迭代待办，详见 [`docs/sprint/当前迭代.md`](docs/sprint/当前迭代.md)。
 
-项目架构和工具分类等技术细节，详见 [`docs/architecture.md`](docs/architecture.md)。  
-代码规范和架构原则，详见 [`docs/conventions.md`](docs/conventions.md)。  
-开发路线和当前待办，详见 [`docs/roadmap.md`](docs/roadmap.md) 和 [`docs/sprint/current.md`](docs/sprint/current.md)。
+项目架构和工具分类等技术细节，详见 [`docs/架构设计.md`](docs/架构设计.md)。  
+代码规范和架构原则，详见 [`docs/编码规范.md`](docs/编码规范.md)。  
+开发路线和当前待办，详见 [`docs/路线图.md`](docs/路线图.md) 和 [`docs/sprint/当前迭代.md`](docs/sprint/当前迭代.md)。
 
 ## 许可证
 
