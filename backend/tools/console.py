@@ -30,9 +30,13 @@ class ConsoleTool(Tool):
                     max_risk = "dangerous"
                     if self._ctx.agent_permissions:
                         max_risk = getattr(self._ctx.agent_permissions, "max_command_risk", "dangerous")
-                    perm_result = self._ctx.permission_mgr.check(command, max_command_risk=max_risk)
+                    perm_result, reason = self._ctx.permission_mgr.explain(
+                        command, max_command_risk=max_risk)
                     if perm_result != "allow":
-                        return (False, "命令被权限规则拒绝")
+                        return (False, (
+                            f"命令被权限策略拒绝：{reason}。"
+                            "不要重复尝试同一命令，请改用低风险替代方案或向用户说明。"
+                        ))
                 except Exception as e:
                     return (False, f"命令权限检查失败: {e}")
 

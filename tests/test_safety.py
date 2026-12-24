@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from backend.safety.command_risk import CommandRisk, classify_command
 from backend.safety.path_guard import resolve_path, is_within_work_dir, PathBoundaryError
 from backend.safety.permission import PermissionManager
+from backend.tools.console import ConsoleTool
+from backend.types import AgentPermissions, Session, ToolContext
 
 
 # ─── Command risk classification ───
@@ -150,6 +152,75 @@ class PermissionManagerRiskTests(unittest.TestCase):
         mgr = self._make_manager(yolo=True)
         self.assertEqual(mgr.check(""), "deny")
         self.assertEqual(mgr.check("   "), "deny")
+
+
+class PermissionExplainTests(unittest.TestCase):
+    """拒绝原因应给出可执行的下一步，便于模型改道而非死磕。"""
+
+    def test_allow_reason_is_empty(self) -> None:
+        decision, reason = PermissionManager().explain("git status")
+        self.assertEqual(decision, "allow")
+        self.assertEqual(reason, "")
+
+    def test_dangerous_deny_hints_yolo_and_alternative(self) -> None:
+        decision, reason = PermissionManager().explain("rm -rf /")
+        self.assertEqual(decision, "deny")
+        self.assertIn("高危", reason)
+        self.assertIn("--yolo", reason)
+        self.assertIn("低风险", reason)
+
+    def test_budget_deny_names_budget(self) -> None:
+        decision, reason = PermissionManager().explain(
+            "git add .", max_command_risk="read_only")
+        self.assertEqual(decision, "deny")
+        self.assertIn("read_only", reason)
+        self.assertIn("风险预算", reason)
+
+    def test_empty_command_deny_reason(self) -> None:
+        decision, reason = PermissionManager(yolo_mode=True).explain("  ")
+        self.assertEqual(decision, "deny")
+        self.assertIn("命令为空", reason)
+
+    def test_check_matches_explain_decision(self) -> None:
+        pm = PermissionManager()
+        for cmd, budget in [("ls", "dangerous"), ("git add .", "read_only"), ("rm -rf /", "dangerous")]:
+            self.assertEqual(pm.check(cmd, max_command_risk=budget),
+                             pm.explain(cmd, max_command_risk=budget)[0])
+
+
+class ConsoleToolDenyTests(unittest.TestCase):
+    """ConsoleTool 把拒绝原因回填给模型，并禁止重复尝试。"""
+
+    @staticmethod
+    def _execute(command: str, *, yolo: bool = False,
+                 max_command_risk: str = "dangerous") -> tuple[bool, str]:
+        with TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            ctx = ToolContext(
+                session=Session(id="t", work_dir=work_dir),
+                work_dir=work_dir,
+                permission_mgr=PermissionManager(yolo_mode=yolo),
+                agent_permissions=AgentPermissions(max_command_risk=max_command_risk),
+            )
+            return asyncio.run(ConsoleTool(ctx).execute(command=command))
+
+    def test_dangerous_deny_message_guides_model(self) -> None:
+        ok, result = self._execute("rm -rf /tmp/canary")
+        self.assertFalse(ok)
+        self.assertIn("高危", result)
+        self.assertIn("--yolo", result)
+        self.assertIn("不要重复尝试", result)
+
+    def test_budget_deny_message_names_budget(self) -> None:
+        ok, result = self._execute("git add .", max_command_risk="read_only")
+        self.assertFalse(ok)
+        self.assertIn("read_only", result)
+        self.assertIn("不要重复尝试", result)
+
+    def test_allowed_command_still_runs(self) -> None:
+        ok, result = self._execute("echo hello")
+        self.assertTrue(ok)
+        self.assertIn("hello", result)
 
 
 # ─── Path boundary protection ───

@@ -623,11 +623,12 @@ async def _run_interactive_cli(config: AppConfig) -> int:
 def main() -> None:
     """CLI 入口。"""
     parser = argparse.ArgumentParser(
-        description="Keke Teamwork CLI——常规任务单 agent 直答 + 内部委派",
+        description="Keke Teamwork CLI——单 Agent 命令行编码助手",
         epilog=(
             "示例:\n"
-            "  # 常规任务（单 agent 直答，复杂任务内部委派）\n"
+            "  # 常规任务\n"
             "  python -m backend.cli \"实现用户登录功能\" --work-dir /path/to/project\n"
+            "  # 放行高危命令\n"
             "  python -m backend.cli \"修复 bug\" --work-dir . --yolo\n"
             "  python -m backend.cli \"重构模块\" --work-dir .\n\n"
             "  # 列出会话\n"

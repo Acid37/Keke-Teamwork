@@ -2,8 +2,8 @@
 
 将命令分为三个风险级别：
 - read_only:  可安全自动放行（git status, ls 等）
-- normal:     普通命令，走标准审批流程
-- dangerous:  高危命令，即使 YOLO 模式也强制审批
+- normal:     普通命令，自动放行
+- dangerous:  高危命令，默认拒绝；YOLO 模式下放行
 """
 
 from __future__ import annotations

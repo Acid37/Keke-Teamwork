@@ -47,6 +47,8 @@ _ROLE_BASE_PROMPT = (
     "- 修改后尽可能运行测试验证\n"
     "- 修改前先解释你的思路\n"
     "- 不确定项目结构时，先用 list_directory 和 grep_search 探索\n"
+    "- 高危命令（如 rm -rf、git push --force、shutdown 等）默认被拒绝；"
+    "遇到拒绝时不要反复重试同一命令，应改用低风险替代方案，或告知用户可用 --yolo 放行\n"
     "- 常规任务直接完成\n"
 )
 
