@@ -82,14 +82,15 @@ class Agent:
 
         Returns AgentResult with final text, tool call history, and token usage.
         """
-        # Build initial messages
+        # Build initial messages.
+        # 延续历史会话时 existing_messages 非空，此时也必须确保 system_prompt
+        # 出现在开头，否则主链路（orchestrator 传历史消息）会丢失角色与行为准则。
         if existing_messages:
             messages = list(existing_messages)
         else:
-            messages = []
-            if self.system_prompt:
-                messages.append({"role": "system", "content": self.system_prompt})
-            messages.append({"role": "user", "content": user_message})
+            messages = [{"role": "user", "content": user_message}]
+        if self.system_prompt and not any(m.get("role") == "system" for m in messages):
+            messages.insert(0, {"role": "system", "content": self.system_prompt})
 
         # Create tool instances
         tool_map = self._create_tools(tool_context)
@@ -335,22 +336,26 @@ class Agent:
 
         try:
             summary_text = ""
+            finished = False
             async for event in self._llm.chat(
                 messages=[{"role": "user", "content": summary_prompt}],
                 max_tokens=2000,
             ):
+                if finished:
+                    # finish 后继续消费完流，避免提前掐断异步生成器
+                    continue
                 if event.text_delta:
                     summary_text += event.text_delta
                 if event.finish:
-                    break
+                    finished = True
         except Exception:
             logger.warning("上下文压缩 LLM 调用失败，保留原始消息")
             return messages
 
-        # 重建消息：system + 摘要 + 最近消息
+        # 重建消息：原 system + 历史摘要（user 角色，避免冒充系统指令）+ 最近消息
         compressed = system_msgs + [
             {
-                "role": "system",
+                "role": "user",
                 "content": (
                     f"[之前的对话摘要]\n{summary_text}\n"
                     "[摘要结束——请从对话中断处继续]"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from uuid import uuid4
 
 from backend.agent import Agent
 from backend.config import AppConfig
@@ -16,12 +15,12 @@ from backend.events import (
     HandoffCompletedEvent,
     HandoffFailedEvent,
     HandoffStartedEvent,
-    ToolCallEvent,
 )
 from backend.model_resolver import ModelResolver
 from backend.prompt_builder import build_delegated_system_prompt, build_handoff_system_prompt
 from backend.safety.file_staging import FileStagingArea
 from backend.safety.permission import PermissionManager
+from backend.tool_broadcast import make_tool_broadcasters
 from backend.tools import resolve_tools
 from backend.types import AgentDefinition, AgentResult, Session, ToolContext
 
@@ -157,7 +156,8 @@ class DelegateRunner:
         agent.system_prompt = (agent_def.system_prompt if agent_def.system_prompt
                                else prompt_builder(session, agent_def))
 
-        bc_tool_call, bc_tool_result = self._make_tool_broadcasters(aid, arole, parent_agent_id, broadcast)
+        bc_tool_call, bc_tool_result = make_tool_broadcasters(
+            aid, arole, broadcast, parent_agent_id=parent_agent_id)
 
         try:
             result = await agent.run(
@@ -206,29 +206,6 @@ class DelegateRunner:
         ).emit(broadcast)
 
         return result
-
-    @staticmethod
-    def _make_tool_broadcasters(agent_id, agent_role, parent_agent_id, broadcast):
-        """创建 tool.call 广播闭包对。"""
-        tool_call_ids: dict[str, list[str]] = {}
-
-        async def broadcast_tool_call(name: str, args: dict):
-            call_id = uuid4().hex[:8]
-            tool_call_ids.setdefault(name, []).append(call_id)
-            await ToolCallEvent(
-                name=name, args=args, stage="running", source=agent_role,
-                call_id=call_id, agent_id=agent_id, parent_agent_id=parent_agent_id,
-            ).emit(broadcast)
-
-        async def broadcast_tool_result(name: str, success: bool, result: str):
-            call_id = tool_call_ids.get(name, []).pop(0) if tool_call_ids.get(name) else uuid4().hex[:8]
-            await ToolCallEvent(
-                name=name, args={"result": result}, stage="completed",
-                source=agent_role, call_id=call_id, success=success,
-                agent_id=agent_id, parent_agent_id=parent_agent_id,
-            ).emit(broadcast)
-
-        return broadcast_tool_call, broadcast_tool_result
 
     @staticmethod
     def format_delegate_result(agent_def: AgentDefinition, result: AgentResult) -> str:

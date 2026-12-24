@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.types import AgentDefinition, Phase, Session
+from backend.types import AgentDefinition, Session
 
 
 def _project_context_block(session: Session, *, compact: bool = False) -> str:
@@ -29,6 +29,14 @@ def _project_context_block(session: Session, *, compact: bool = False) -> str:
     return f"\n项目背景：\n{summary}\n"
 
 
+def _repo_map_block(session: Session) -> str:
+    """从 session.repo_map 生成项目结构地图注入段落。"""
+    repo_map = getattr(session, "repo_map", None)
+    if not repo_map:
+        return ""
+    return f"\n项目结构地图：\n{repo_map}\n"
+
+
 def build_system_prompt(session: Session, agent_def: AgentDefinition | None = None) -> str:
     """构建 main Agent / 通用 Assistant 的默认系统提示词。"""
     role = agent_def.role if agent_def else "assistant"
@@ -36,7 +44,11 @@ def build_system_prompt(session: Session, agent_def: AgentDefinition | None = No
     tools_block = _tools_block(agent_def)
 
     base = _ROLE_BASE_PROMPTS.get(role, _ROLE_BASE_PROMPTS["assistant"])
-    return base.format(work_dir=session.work_dir, context_block=context_block, tools_block=tools_block)
+    return base.format(
+        work_dir=session.work_dir,
+        context_block=context_block,
+        tools_block=tools_block,
+    ) + _repo_map_block(session)
 
 
 _ROLE_BASE_PROMPTS: dict[str, str] = {
@@ -158,24 +170,3 @@ shell 命令必须遵守配置的审批规则。不要将工作委派给其他 A
 - 仅在有用时运行聚焦的验证命令。
 - 总结所做的变更、验证的内容以及任何残留风险。
 """
-
-
-# ─── 项目结构地图注入 ───
-
-
-def _repo_map_block(session: Session) -> str:
-    """从 session.repo_map 生成项目结构地图注入段落。"""
-    repo_map = getattr(session, "repo_map", None)
-    if not repo_map:
-        return ""
-    return f"\n项目结构地图：\n{repo_map}\n"
-
-
-def build_phase_prompt(
-    session: Session,
-    agent_def: AgentDefinition | None,
-    phase: Phase,
-) -> str:
-    """构建系统提示词并附加项目结构地图（保留 phase 参数兼容调用方）。"""
-    base = build_system_prompt(session, agent_def)
-    return base + _repo_map_block(session)

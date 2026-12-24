@@ -1,7 +1,6 @@
 """Agent 编排层。
 
-编排入口：保持现有单 Agent 行为不变，但将执行流程移到 orchestrator 边界内，
-以便添加委派/handoff 和并行 researcher，而不再膨胀 ws_server.py。
+协调单 Agent 主链路的消息分发、项目上下文、并行研究、委派/handoff 与标题生成。
 """
 
 from __future__ import annotations
@@ -10,7 +9,6 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from uuid import uuid4
 
 from backend.agent import Agent
 from backend.agent_store import AgentStore
@@ -18,43 +16,20 @@ from backend.config import AppConfig
 from backend.context_builder import build_project_context
 from backend.delegate_runner import DelegateRunner
 from backend.model_resolver import ModelResolver
-from backend.prompt_builder import build_phase_prompt, build_system_prompt
+from backend.prompt_builder import build_system_prompt
 from backend.repo_map import build_repo_map
 from backend.research_runner import ResearchRunner
 from backend.safety.file_staging import FileStagingArea
 from backend.safety.permission import PermissionManager
 from backend.session import SessionStore
 from backend.title_service import TitleService
-from backend.tools import ALL_TOOLS, has_write_tool, is_read_only_tool_set, resolve_tools
-from backend.types import AgentDefinition, AgentResult, Phase, Session, ToolContext
+from backend.tool_broadcast import make_tool_broadcasters
+from backend.tools import ALL_TOOLS, has_write_tool, resolve_tools
+from backend.types import AgentDefinition, Phase, Session, ToolContext
 
 logger = logging.getLogger(__name__)
 
 Broadcast = Callable[[str, dict], Awaitable[None]]
-
-
-def _make_tool_broadcasters(
-    agent_id: str, agent_role: str, broadcast: Broadcast,
-) -> tuple[Callable[[str, dict], Awaitable[None]], Callable[[str, bool, str], Awaitable[None]]]:
-    """创建 tool.call 广播闭包对。"""
-    tool_call_ids: dict[str, list[str]] = {}
-
-    async def broadcast_tool_call(name: str, args: dict):
-        call_id = uuid4().hex[:8]
-        tool_call_ids.setdefault(name, []).append(call_id)
-        await broadcast("tool.call", {
-            "name": name, "args": args, "stage": "running",
-            "source": agent_role, "call_id": call_id, "agent_id": agent_id,
-        })
-
-    async def broadcast_tool_result(name: str, success: bool, result: str):
-        call_id = tool_call_ids.get(name, []).pop(0) if tool_call_ids.get(name) else uuid4().hex[:8]
-        await broadcast("tool.call", {
-            "name": name, "args": {"result": result}, "stage": "completed",
-            "source": agent_role, "call_id": call_id, "success": success, "agent_id": agent_id,
-        })
-
-    return broadcast_tool_call, broadcast_tool_result
 
 
 class AgentOrchestrator:
@@ -75,6 +50,8 @@ class AgentOrchestrator:
         self._delegate_runner = DelegateRunner(config, agent_store, self._model_resolver)
         self._research_runner = ResearchRunner(config, agent_store, self._delegate_runner)
         self._title_service = TitleService(config, session_store, llm)
+        # 持有后台标题任务引用，避免单次 CLI 进程退出前被 GC 或来不及落盘
+        self._title_tasks: set[asyncio.Task] = set()
 
     # ─── 主入口 ───
 
@@ -85,18 +62,26 @@ class AgentOrchestrator:
         session.last_active_at = time.time()
         session.messages.append({"role": "user", "content": text})
 
-        # 首次用户消息时构建项目上下文
+        # 首次用户消息时构建项目上下文与项目结构地图（会话内缓存）
         if len(session.messages) == 1 and session.project_context is None:
             try:
                 session.project_context = build_project_context(session.work_dir)
             except Exception:
                 logger.debug("项目上下文构建失败", exc_info=True)
+        if session.repo_map is None:
+            try:
+                session.repo_map = build_repo_map(session.work_dir)
+            except Exception:
+                logger.debug("repo_map 构建失败", exc_info=True)
+                session.repo_map = ""
 
         # 标题生成
         if self._title_service.should_generate_title(session):
             session.title = self._title_service.generate_title(text, session.work_dir)
-            asyncio.create_task(self._title_service.update_title_with_llm(
+            title_task = asyncio.create_task(self._title_service.update_title_with_llm(
                 session=session, user_text=text, broadcast=broadcast))
+            self._title_tasks.add(title_task)
+            title_task.add_done_callback(self._title_tasks.discard)
 
         # 解析 Agent
         if session.solo_mode:
@@ -124,7 +109,7 @@ class AgentOrchestrator:
         permission_mgr = PermissionManager(broadcast=broadcast, yolo_mode=session.yolo_mode)
         self._permission_managers[session.id] = permission_mgr
         tool_context = self._build_tool_context(session, aid, staging, permission_mgr, broadcast, agent_def)
-        broadcast_tool_call, broadcast_tool_result = _make_tool_broadcasters(aid, arole, broadcast)
+        broadcast_tool_call, broadcast_tool_result = make_tool_broadcasters(aid, arole, broadcast)
 
         # 构建 Agent
         agent = self._create_agent(llm, agent_def, effective_model, session)
@@ -163,128 +148,8 @@ class AgentOrchestrator:
             await broadcast("agent.status", {"phase": "error", "detail": str(e)})
         finally:
             self._permission_managers.pop(session.id, None)
-
-    # ─── 工作流 Agent 执行 ───
-
-    async def run_workflow_agent(
-        self,
-        *,
-        agent_id: str,
-        session: Session,
-        user_message: str,
-        broadcast: Broadcast,
-        phase: Phase,
-    ) -> tuple[AgentResult, FileStagingArea | None]:
-        """运行工作流中的单个阶段 Agent。
-
-        与 run_user_message 不同，此方法不做并行研究、标题生成等，
-        专注于执行指定 Agent 并返回结果。
-
-        Args:
-            agent_id: Agent ID（planner / coder / reviewer）
-            session: 当前会话
-            user_message: 传递给 Agent 的用户消息
-            broadcast: 广播闭包
-            phase: 当前工作流阶段（用于构建阶段感知提示词）
-
-        Returns:
-            (AgentResult, staging) — staging 在 coder 阶段非 None
-        """
-        agent_def = self._resolve_agent(agent_id)
-        if not agent_def:
-            raise ValueError(f"Agent '{agent_id}' not found")
-
-        # 懒构建 repo_map（首次调用时扫描项目结构，后续从 session 缓存读取）
-        if session.repo_map is None:
-            try:
-                session.repo_map = build_repo_map(session.work_dir)
-            except Exception:
-                logger.debug("repo_map 构建失败", exc_info=True)
-                session.repo_map = ""
-
-        aid, aname, arole, acolor = (
-            agent_def.agent_id, agent_def.name, agent_def.role, agent_def.color)
-
-        effective_model = self._model_resolver.resolve_model(agent_def)
-        llm = self._model_resolver.create_llm_for_agent(
-            agent_def, effective_model,
-            agent_def.provider or self._config.provider)
-        context_limit = self._model_resolver.resolve_context_limit(agent_def)
-
-        await broadcast("agent.started", {
-            "agent_id": aid, "agent_name": aname,
-            "role": arole, "color": acolor})
-
-        needs_staging = has_write_tool(agent_def.tools)
-        staging = FileStagingArea(session.work_dir) if needs_staging else None
-
-        permission_mgr = PermissionManager(
-            broadcast=broadcast, yolo_mode=session.yolo_mode)
-        self._permission_managers[session.id] = permission_mgr
-
-        tool_context = self._build_tool_context(
-            session, aid, staging, permission_mgr, broadcast, agent_def)
-        broadcast_tool_call, broadcast_tool_result = _make_tool_broadcasters(
-            aid, arole, broadcast)
-
-        agent = Agent(
-            llm, model=effective_model, temperature=agent_def.temperature,
-            max_tool_rounds=agent_def.max_tool_rounds,
-            agent_id=aid, role=arole, agent_name=aname)
-        agent.tools = resolve_tools(agent_def.tools) if agent_def.tools else ALL_TOOLS
-        agent.system_prompt = build_phase_prompt(session, agent_def, phase)
-
-        try:
-            result = await agent.run(
-                user_message=user_message,
-                tool_context=tool_context,
-                existing_messages=None,
-                max_tool_rounds=agent_def.max_tool_rounds,
-                context_limit=context_limit,
-                on_text=lambda t: broadcast("agent.text", {
-                    "text": t, "source": arole, "is_final": False,
-                    "agent_id": aid, "agent_name": aname,
-                    "role": arole, "color": acolor}),
-                on_thinking=lambda t: broadcast("agent.thinking", {
-                    "text": t, "source": arole,
-                    "agent_id": aid, "agent_name": aname}),
-                on_tool_call=broadcast_tool_call,
-                on_tool_result=broadcast_tool_result,
-            )
-            if result.error:
-                raise RuntimeError(result.error)
-
-            session.usage_total += result.usage
-
-            # 广播文件变更（实时 Diff 展示）
-            if staging is not None:
-                commit = staging.commit()
-                if commit.files_changed > 0:
-                    await broadcast("files.changed", {
-                        "summary": commit.summary,
-                        "combined_diff": commit.combined_diff,
-                        "files": [{"path": str(d.path), "action": d.action,
-                                   "diff_text": d.diff_text}
-                                  for d in commit.diffs],
-                    })
-
-            await broadcast("agent.completed", {
-                "agent_id": aid, "agent_name": aname, "role": arole,
-                "summary": result.text[:200] if result.text else "",
-                "usage": {"input_tokens": result.usage.input_tokens,
-                          "output_tokens": result.usage.output_tokens}})
-
-            return result, staging
-        except asyncio.CancelledError:
-            if staging:
-                staging.rollback()
-            raise
-        except Exception:
-            if staging:
-                staging.rollback()
-            raise
-        finally:
-            self._permission_managers.pop(session.id, None)
+            if self._title_tasks:
+                await asyncio.gather(*self._title_tasks, return_exceptions=True)
 
     # ─── 私有方法 ───
 
@@ -370,11 +235,3 @@ class AgentOrchestrator:
 
     def _resolve_agent(self, agent_id: str) -> AgentDefinition | None:
         return self._agent_store.get_agent(agent_id) or self._agent_store.get_agent("main")
-
-    @classmethod
-    def _is_read_only_agent(cls, agent_def: AgentDefinition) -> bool:
-        return is_read_only_tool_set(agent_def.tools)
-
-    @classmethod
-    def _has_write_tools(cls, agent_def: AgentDefinition) -> bool:
-        return has_write_tool(agent_def.tools)

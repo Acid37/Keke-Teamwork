@@ -1,17 +1,15 @@
 """Repo Map — 项目结构地图。
 
 深度扫描工作目录，生成包含函数/类签名的紧凑文本，
-注入各阶段 Agent 的 system prompt，避免 Agent 重复用工具探索代码。
+注入主 Agent 的 system prompt，避免 Agent 重复用工具探索代码。
 
 输出示例::
 
     backend/
-      workflow/
-        engine.py: class WorkflowRunner — execute(), handle_user_command(), _run_planner()
-        types.py: class SubTask, class TaskList, class DiffSet, class ReviewReport
-      cli.py: main(), _run_workflow_cli()
+      agent.py: class Agent — run(), _compress_context()
+      cli.py: _run_single_agent_once(), _run_interactive_cli()
     tests/
-      test_workflow.py: TestExecute, TestApprovePlan
+      test_llm_stream.py: TestAgentUsage, TestAgentSystemPrompt
 
 设计原则：
 - 只扫描源码文件（.py/.ts/.tsx/.js/.jsx/.go/.rs/.java）

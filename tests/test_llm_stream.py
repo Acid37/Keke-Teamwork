@@ -86,8 +86,10 @@ class _FakeLLM:
     def __init__(self, events: list[StreamEvent]):
         self._events = events
         self.exhausted = False
+        self.calls: list[dict] = []
 
     async def chat(self, **kwargs):
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
         for event in self._events:
             yield event
         self.exhausted = True
@@ -106,3 +108,49 @@ class TestAgentUsage:
         assert llm.exhausted is True
         assert result.text == "hi"
         assert result.usage == TokenUsage(11, 4)
+
+
+class TestAgentSystemPrompt:
+    def test_injects_system_prompt_when_continuing_existing_messages(self):
+        """主链路传历史消息时，system_prompt 仍必须位于消息开头。"""
+        llm = _FakeLLM([StreamEvent(text_delta="ok"), StreamEvent(finish=True)])
+        agent = Agent(llm)
+        agent.system_prompt = "你是编程助手"
+        history = [
+            {"role": "user", "content": "上一轮"},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": "这一轮"},
+        ]
+
+        asyncio.run(agent.run("这一轮", existing_messages=history, max_tool_rounds=3))
+
+        messages = llm.calls[0]["messages"]
+        assert messages[0] == {"role": "system", "content": "你是编程助手"}
+        assert messages[1:] == history
+        assert sum(1 for m in messages if m["role"] == "system") == 1
+
+    def test_does_not_duplicate_existing_system_message(self):
+        llm = _FakeLLM([StreamEvent(text_delta="ok"), StreamEvent(finish=True)])
+        agent = Agent(llm)
+        agent.system_prompt = "新提示词"
+        history = [
+            {"role": "system", "content": "已有提示词"},
+            {"role": "user", "content": "继续"},
+        ]
+
+        asyncio.run(agent.run("继续", existing_messages=history, max_tool_rounds=3))
+
+        messages = llm.calls[0]["messages"]
+        assert messages[0] == {"role": "system", "content": "已有提示词"}
+        assert sum(1 for m in messages if m["role"] == "system") == 1
+
+    def test_injects_system_prompt_on_fresh_run(self):
+        llm = _FakeLLM([StreamEvent(text_delta="ok"), StreamEvent(finish=True)])
+        agent = Agent(llm)
+        agent.system_prompt = "你是编程助手"
+
+        asyncio.run(agent.run("hello", max_tool_rounds=3))
+
+        messages = llm.calls[0]["messages"]
+        assert messages[0] == {"role": "system", "content": "你是编程助手"}
+        assert messages[1] == {"role": "user", "content": "hello"}

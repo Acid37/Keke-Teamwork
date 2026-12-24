@@ -1,3 +1,5 @@
+import copy
+
 from backend.types import ToolResult, ToolSchema
 from backend.tools.base import Tool, ToolCategory
 
@@ -33,7 +35,8 @@ class DelegateTool(Tool):
 
     def to_schema(self) -> ToolSchema:
         """生成工具 schema，并把当前已配置的 Agent 列表动态注入描述。"""
-        schema = ToolSchema(self.name, self.description, self.parameters)
+        # 深拷贝，避免注入可用 Agent 列表时原地污染类级 parameters 定义
+        schema = ToolSchema(self.name, self.description, copy.deepcopy(self.parameters))
         agents = getattr(self._ctx, "available_agents", None) or []
         if agents:
             ids = [a.agent_id for a in agents]
