@@ -34,6 +34,7 @@ class StreamEvent:
     text_delta: str | None = None
     thinking_delta: str | None = None
     tool_calls: list[ToolCall] | None = None
+    usage: TokenUsage | None = None
     finish: bool = False
 
 

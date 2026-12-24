@@ -367,6 +367,12 @@ def _make_json_broadcast(
     """
 
     async def broadcast(event_type: str, payload: dict) -> None:
+        # 过滤模型流式输出中纯空白的中间 delta（如 "\n\n"），避免刷屏；
+        # is_final=True 的结束事件一律保留。
+        if event_type == "agent.text" and not payload.get("is_final", False):
+            text = payload.get("text", "")
+            if isinstance(text, str) and not text.strip():
+                return
         print(
             json.dumps({"type": event_type, "payload": payload}, ensure_ascii=False),
             flush=True,

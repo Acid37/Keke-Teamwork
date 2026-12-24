@@ -108,6 +108,7 @@ class Agent:
             round_thinking = ""
             tool_calls: list[ToolCall] = []
 
+            finished = False
             try:
                 async for event in self._llm.chat(
                     messages=messages,
@@ -115,6 +116,12 @@ class Agent:
                     model=self._model,
                     temperature=self._temperature,
                 ):
+                    if event.usage:
+                        usage += event.usage
+                    if finished:
+                        # finish 后继续消费完流，只收 usage，避免提前掐断异步生成器
+                        continue
+
                     if event.text_delta:
                         round_text += event.text_delta
                         if on_text:
@@ -129,7 +136,7 @@ class Agent:
                         tool_calls = event.tool_calls
 
                     if event.finish:
-                        break
+                        finished = True
 
             except Exception as e:
                 logger.exception("LLM call failed")

@@ -135,6 +135,15 @@ class TestJsonBroadcast:
         assert events[2]["type"] == "error"
         assert "\033[" not in capsys.readouterr().out
 
+    def test_filters_blank_intermediate_deltas(self, capsys):
+        b = _make_json_broadcast()
+        _emit(b, "agent.text", {"text": "\n\n", "is_final": False})
+        _emit(b, "agent.text", {"text": "  ", "is_final": False})
+        _emit(b, "agent.text", {"text": "正文", "is_final": False})
+        _emit(b, "agent.text", {"text": "", "is_final": True})
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [e["payload"]["text"] for e in events] == ["正文", ""]
+
     def test_list_sessions_json(self, capsys, tmp_path):
         config = AppConfig(data_dir=tmp_path)
         store = SessionStore(config.data_dir)

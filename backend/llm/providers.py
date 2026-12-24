@@ -5,7 +5,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 
-from backend.types import ToolCall, StreamEvent
+from backend.types import ToolCall, StreamEvent, TokenUsage
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +49,22 @@ class OpenAICompatProvider:
 
         # Accumulators for streaming tool calls
         tool_accum: dict[int, dict] = {}  # index -> {id, name, arguments_str}
+        usage: TokenUsage | None = None
+        finished = False
 
         try:
             stream = await self._client.chat.completions.create(**kwargs)
 
             async for chunk in stream:
-                if not chunk.choices:
+                # usage-only chunk 通常没有 choices，须先于 choices 判空处理
+                if getattr(chunk, "usage", None):
+                    u = chunk.usage
+                    usage = TokenUsage(
+                        input_tokens=getattr(u, "prompt_tokens", 0) or 0,
+                        output_tokens=getattr(u, "completion_tokens", 0) or 0,
+                    )
+
+                if not chunk.choices or finished:
                     continue
 
                 delta = chunk.choices[0].delta
@@ -90,6 +100,7 @@ class OpenAICompatProvider:
 
                 # Finish reason — emit accumulated tool calls
                 if finish_reason:
+                    finished = True
                     if tool_accum:
                         calls = []
                         for idx in sorted(tool_accum):
@@ -111,7 +122,11 @@ class OpenAICompatProvider:
                         yield StreamEvent(tool_calls=calls, finish=True)
                     else:
                         yield StreamEvent(finish=True)
-                    return
+                    # 不提前 return：继续消费完流，才能拿到末尾的 usage chunk
+                    # 并让底层异步生成器正常关闭（避免 aclose() 报错）
+
+            if usage:
+                yield StreamEvent(usage=usage)
 
         except Exception:
             logger.exception("OpenAI-compatible API call failed")
