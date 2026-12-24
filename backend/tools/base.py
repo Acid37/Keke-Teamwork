@@ -5,7 +5,7 @@ from backend.types import ToolSchema, ToolResult, ToolContext
 from backend.safety.path_guard import (
     resolve_path,
     check_agent_path_permissions,
-    PathBoundaryError,
+    ProtectedPathError,
     AgentPathDeniedError,
 )
 
@@ -46,7 +46,7 @@ class Tool:
         """解析路径 + 检查 Agent 权限。成功返回 Path，失败返回 (False, msg)。"""
         try:
             target = resolve_path(path_str, self._ctx.work_dir) if path_str is not None else self._ctx.work_dir.resolve()
-        except PathBoundaryError as e:
+        except ProtectedPathError as e:
             return (False, str(e))
         try:
             check_agent_path_permissions(target, self._ctx.work_dir, self._ctx.agent_permissions)

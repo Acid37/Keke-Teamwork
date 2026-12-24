@@ -1,9 +1,10 @@
-"""路径边界保护，用于文件和搜索工具。
+"""路径解析与自保护，用于文件和搜索工具。
 
-确保工具不能访问项目 work_dir 之外的路径。
-防止 Agent 读取或修改系统文件、用户凭据等敏感数据。
+work_dir 只是相对路径基准与上下文起点，不再限制 Agent 访问范围：
+绝对路径和相对 work_dir 向上的路径均允许解析。
 
-v0.3：新增 per-agent 路径约束（allowed_paths / denied_paths）。
+唯一的硬保护是「自家配电箱」：禁止访问 ~/.keke-teamwork/ 下的
+配置、密钥与会话库，避免 Agent 改坏或泄露自身运行所需的状态。
 """
 
 from __future__ import annotations
@@ -11,16 +12,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any  # noqa: F401 — AgentPermissions 惰性引用
 
+PROTECTED_DIR = Path.home() / ".keke-teamwork"
 
-class PathBoundaryError(Exception):
-    """路径尝试逃逸 work_dir 边界时抛出。"""
 
-    def __init__(self, path: Path, work_dir: Path):
+class ProtectedPathError(Exception):
+    """路径命中自保护目录时抛出。"""
+
+    def __init__(self, path: Path):
         self.path = path
-        self.work_dir = work_dir
         super().__init__(
-            f"路径 '{path}' 在项目目录 '{work_dir}' 之外。"
-            f"路径边界保护已拒绝访问。"
+            f"路径 '{path}' 属于 Keke 自身配置/状态目录 '{PROTECTED_DIR}'，已拒绝访问。"
         )
 
 
@@ -37,49 +38,34 @@ class AgentPathDeniedError(Exception):
 
 
 def resolve_path(path_str: str, work_dir: Path) -> Path:
-    """解析相对于 work_dir 的路径字符串。
+    """解析路径字符串为绝对路径。
 
-    - 相对路径会与 work_dir 拼接。
-    - 绝对路径直接使用，但必须在 work_dir 范围内。
-    - 符号链接会被解析以检查真实目标。
+    - 相对路径与 work_dir 拼接。
+    - 绝对路径直接使用。
+    - 不限制 work_dir 边界，但会拦截 PROTECTED_DIR 自保护目录。
 
     参数：
         path_str: 工具参数中的路径字符串。
-        work_dir: 项目工作目录。
+        work_dir: 相对路径的基准目录。
 
     返回：
         解析后的绝对路径。
 
     抛出：
-        PathBoundaryError: 解析后的路径在 work_dir 之外。
+        ProtectedPathError: 路径落在自保护目录内。
     """
     raw = Path(path_str)
-    if not raw.is_absolute():
-        resolved = (work_dir / raw).resolve()
-    else:
-        resolved = raw.resolve()
+    resolved = (work_dir / raw).resolve() if not raw.is_absolute() else raw.resolve()
 
-    work_dir_resolved = work_dir.resolve()
-
-    # 检查解析后的路径是否在 work_dir 内
     try:
-        resolved.relative_to(work_dir_resolved)
+        resolved.relative_to(PROTECTED_DIR.resolve())
     except ValueError:
-        raise PathBoundaryError(resolved, work_dir_resolved) from None
-
-    return resolved
+        return resolved
+    raise ProtectedPathError(resolved) from None
 
 
 def is_within_work_dir(path: Path, work_dir: Path) -> bool:
-    """检查路径是否在 work_dir 内，不抛出异常。
-
-    参数：
-        path: 要检查的路径（应为已解析的绝对路径）。
-        work_dir: 项目工作目录。
-
-    返回：
-        路径在 work_dir 内返回 True，否则返回 False。
-    """
+    """检查路径是否在 work_dir 内，不抛出异常。"""
     try:
         path.resolve().relative_to(work_dir.resolve())
         return True
@@ -92,17 +78,13 @@ def check_agent_path_permissions(
     work_dir: Path,
     agent_permissions: Any,  # AgentPermissions | None
 ) -> None:
-    """检查 Agent 是否有权访问给定路径（在 work_dir 边界检查之后调用）。
+    """检查 Agent 的路径权限（per-agent 约束，可选）。
 
     校验顺序：denied_paths → allowed_paths。
     - denied_paths 优先：一旦匹配，直接拒绝。
     - allowed_paths：若配置了白名单，路径必须匹配至少一条。
     - permissions 为 None 时一律放行（向后兼容）。
-
-    参数：
-        resolved_path: 已经 resolve_path() 处理过的绝对路径。
-        work_dir: 项目工作目录（已 resolve）。
-        agent_permissions: AgentPermissions 或 None。
+    - work_dir 内用相对路径匹配，work_dir 外用绝对路径匹配。
 
     抛出：
         AgentPathDeniedError: 权限拒绝。
@@ -111,24 +93,19 @@ def check_agent_path_permissions(
         return
 
     try:
-        rel = resolved_path.relative_to(work_dir.resolve())
+        candidate = resolved_path.relative_to(work_dir.resolve()).as_posix()
     except ValueError:
-        # 不在 work_dir 内——resolve_path 已拦截，兜底
-        raise AgentPathDeniedError(resolved_path, "不在项目目录内") from None
+        candidate = resolved_path.as_posix()
 
-    rel_str = rel.as_posix()
-
-    # 1) denied_paths 优先
     denied = getattr(agent_permissions, "denied_paths", None) or []
     for pattern in denied:
-        if _glob_match(rel_str, pattern):
+        if _glob_match(candidate, pattern):
             raise AgentPathDeniedError(resolved_path, f"匹配拒绝规则 '{pattern}'")
 
-    # 2) allowed_paths 白名单
     allowed = getattr(agent_permissions, "allowed_paths", None)
     if allowed:
         for pattern in allowed:
-            if _glob_match(rel_str, pattern):
+            if _glob_match(candidate, pattern):
                 return
         raise AgentPathDeniedError(
             resolved_path,
@@ -136,6 +113,6 @@ def check_agent_path_permissions(
         )
 
 
-def _glob_match(rel_path: str, pattern: str) -> bool:
+def _glob_match(path_str: str, pattern: str) -> bool:
     """用 Path.match 做路径 glob 匹配，正确区分目录分隔符。"""
-    return Path(rel_path).match(pattern)
+    return Path(path_str).match(pattern)

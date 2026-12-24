@@ -1,4 +1,4 @@
-"""命令风险分级和路径边界保护的测试。"""
+"""命令风险分级和路径解析/自保护的测试。"""
 
 import asyncio
 import unittest
@@ -6,7 +6,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from backend.safety.command_risk import CommandRisk, classify_command
-from backend.safety.path_guard import resolve_path, is_within_work_dir, PathBoundaryError
+from backend.safety.path_guard import (
+    PROTECTED_DIR,
+    ProtectedPathError,
+    is_within_work_dir,
+    resolve_path,
+)
 from backend.safety.permission import PermissionManager
 from backend.tools.console import ConsoleTool
 from backend.types import AgentPermissions, Session, ToolContext
@@ -223,11 +228,11 @@ class ConsoleToolDenyTests(unittest.TestCase):
         self.assertIn("hello", result)
 
 
-# ─── Path boundary protection ───
+# ─── Path resolution & self-protection ───
 
 
-class PathBoundaryTests(unittest.TestCase):
-    """验证路径边界保护逻辑。"""
+class PathResolveTests(unittest.TestCase):
+    """验证路径自由解析与自保护目录。"""
 
     def test_relative_path_within_work_dir(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -242,23 +247,17 @@ class PathBoundaryTests(unittest.TestCase):
             result = resolve_path(abs_path, work_dir)
             self.assertEqual(result, Path(abs_path).resolve())
 
-    def test_relative_path_escape_denied(self) -> None:
+    def test_relative_path_escape_allowed(self) -> None:
         with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            with self.assertRaises(PathBoundaryError):
-                resolve_path("../../etc/passwd", work_dir)
+            work_dir = Path(tmp) / "a" / "b"
+            work_dir.mkdir(parents=True)
+            result = resolve_path("../../target.txt", work_dir)
+            self.assertEqual(result, (Path(tmp) / "target.txt").resolve())
 
-    def test_absolute_path_outside_denied(self) -> None:
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            with self.assertRaises(PathBoundaryError):
-                resolve_path("/etc/passwd", work_dir)
-
-    def test_dotdot_escape_denied(self) -> None:
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            with self.assertRaises(PathBoundaryError):
-                resolve_path("../../../Windows/System32/config/SAM", work_dir)
+    def test_absolute_path_outside_allowed(self) -> None:
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            result = resolve_path(str(Path(other) / "outside.txt"), Path(tmp))
+            self.assertEqual(result, (Path(other) / "outside.txt").resolve())
 
     def test_is_within_work_dir_true(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -267,27 +266,30 @@ class PathBoundaryTests(unittest.TestCase):
             self.assertTrue(is_within_work_dir(path, work_dir))
 
     def test_is_within_work_dir_false(self) -> None:
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            self.assertFalse(is_within_work_dir(Path(other), Path(tmp)))
+
+    def test_protected_dir_absolute_denied(self) -> None:
         with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            path = Path("/etc/passwd")
-            self.assertFalse(is_within_work_dir(path, work_dir))
+            with self.assertRaises(ProtectedPathError):
+                resolve_path(str(PROTECTED_DIR / "config.json"), Path(tmp))
 
-    def test_nested_relative_path_allowed(self) -> None:
+    def test_protected_dir_relative_denied(self) -> None:
+        import os
         with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            result = resolve_path("backend/tools/base.py", work_dir)
-            self.assertTrue(str(result).startswith(str(work_dir.resolve())))
+            rel = os.path.relpath(PROTECTED_DIR / "config.json", tmp)
+            with self.assertRaises(ProtectedPathError):
+                resolve_path(rel, Path(tmp))
 
 
-# ─── Tool integration: path boundary in tools ───
+# ─── Tool integration: free paths + self-protection ───
 
 
-class ToolPathBoundaryIntegrationTests(unittest.TestCase):
-    """验证工具拒绝超出 work_dir 的路径。"""
+class ToolPathFreedomIntegrationTests(unittest.TestCase):
+    """验证工具可跨目录访问，但配置自保护目录仍被拒绝。"""
 
     def _make_context(self, work_dir: Path):
-        from backend.types import ToolContext, Session
-        session = Session(id="test-boundary", work_dir=work_dir)
+        session = Session(id="test-path-freedom", work_dir=work_dir)
         return ToolContext(
             session=session,
             work_dir=work_dir,
@@ -296,63 +298,46 @@ class ToolPathBoundaryIntegrationTests(unittest.TestCase):
             broadcast=None,
         )
 
-    def test_read_tool_rejects_outside_path(self) -> None:
+    def test_read_tool_allows_outside_path(self) -> None:
+        from backend.tools.read import ReadTool
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            outside = Path(other) / "note.txt"
+            outside.write_text("hello outside", encoding="utf-8")
+            tool = ReadTool(self._make_context(Path(tmp)))
+            success, msg = asyncio.run(tool.execute(path=str(outside)))
+            self.assertTrue(success)
+            self.assertIn("hello outside", msg)
+
+    def test_write_tool_allows_outside_path(self) -> None:
+        from backend.tools.write import WriteTool
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            outside = Path(other) / "created.txt"
+            tool = WriteTool(self._make_context(Path(tmp)))
+            success, _ = asyncio.run(tool.execute(path=str(outside), content="created"))
+            self.assertTrue(success)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "created")
+
+    def test_read_tool_denies_protected_config(self) -> None:
         from backend.tools.read import ReadTool
         with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            ctx = self._make_context(work_dir)
-            tool = ReadTool(ctx)
-            success, msg = asyncio.run(tool.execute(path="../../etc/passwd"))
+            tool = ReadTool(self._make_context(Path(tmp)))
+            success, msg = asyncio.run(tool.execute(path=str(PROTECTED_DIR / "config.json")))
             self.assertFalse(success)
-            self.assertIn("在项目目录", msg)
+            self.assertIn("自身配置", msg)
 
-    def test_write_tool_rejects_outside_path(self) -> None:
+    def test_write_tool_denies_protected_config(self) -> None:
         from backend.tools.write import WriteTool
         with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            ctx = self._make_context(work_dir)
-            tool = WriteTool(ctx)
-            success, msg = asyncio.run(tool.execute(path="../../evil.txt", content="bad"))
-            self.assertFalse(success)
-            self.assertIn("在项目目录", msg)
-
-    def test_edit_tool_rejects_outside_path(self) -> None:
-        from backend.tools.edit import EditTool
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            ctx = self._make_context(work_dir)
-            tool = EditTool(ctx)
+            tool = WriteTool(self._make_context(Path(tmp)))
             success, msg = asyncio.run(tool.execute(
-                path="../../etc/hosts", old_text="x", new_text="y"
-            ))
+                path=str(PROTECTED_DIR / "config.json"), content="tampered"))
             self.assertFalse(success)
-            self.assertIn("在项目目录", msg)
-
-    def test_find_tool_rejects_outside_path(self) -> None:
-        from backend.tools.find import FindTool
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            ctx = self._make_context(work_dir)
-            tool = FindTool(ctx)
-            success, msg = asyncio.run(tool.execute(pattern="*.py", path="../../"))
-            self.assertFalse(success)
-            self.assertIn("在项目目录", msg)
-
-    def test_ls_tool_rejects_outside_path(self) -> None:
-        from backend.tools.ls import LsTool
-        with TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            ctx = self._make_context(work_dir)
-            tool = LsTool(ctx)
-            success, msg = asyncio.run(tool.execute(path="../../"))
-            self.assertFalse(success)
-            self.assertIn("在项目目录", msg)
+            self.assertIn("自身配置", msg)
 
     def test_read_tool_allows_inside_path(self) -> None:
         from backend.tools.read import ReadTool
         with TemporaryDirectory() as tmp:
             work_dir = Path(tmp)
-            # Create a test file
             test_file = work_dir / "test.txt"
             test_file.write_text("hello world", encoding="utf-8")
 

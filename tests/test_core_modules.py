@@ -271,7 +271,7 @@ class FileStagingAreaTests(unittest.TestCase):
         staging.stage_write(Path("f.txt"), "x")
         result = staging.commit()
         self.assertIn("1 file(s) changed", result.summary)
-        self.assertIn("create f.txt", result.summary)
+        self.assertIn(f"create {(self._work_dir / 'f.txt').resolve()}", result.summary)
 
     def test_commit_combined_diff(self) -> None:
         staging = FileStagingArea(self._work_dir)
@@ -305,22 +305,50 @@ class FileStagingAreaTests(unittest.TestCase):
         staging.rollback()
         self.assertEqual((self._work_dir / "untracked.txt").read_text(), "leave me alone")
 
-    # ── skip logic ──
+    # ── lazy baseline ──
 
-    def test_capture_baseline_skips_large_files(self) -> None:
+    def test_lazy_baseline_only_records_touched_files(self) -> None:
+        self._write_file("untouched.txt", "leave me")
+        staging = FileStagingArea(self._work_dir)
+        self.assertEqual(staging._baseline, {})
+        staging.stage_write(Path("touched.txt"), "new")
+        self.assertEqual(set(staging._baseline), {(self._work_dir / "touched.txt").resolve()})
+
+    def test_lazy_baseline_ignores_large_untracked_files(self) -> None:
         self._write_file("small.txt", "ok")
-        big = self._work_dir / "big.txt"
-        big.write_bytes(b"\x00" * (FileStagingArea.MAX_FILE_SIZE + 1))
+        big = self._work_dir / "big.bin"
+        big.write_bytes(b"\x00" * (2 * 1024 * 1024 + 1))
         staging = FileStagingArea(self._work_dir)
-        self.assertIn((self._work_dir / "small.txt").resolve(), staging._baseline)
-        self.assertNotIn(big.resolve(), staging._baseline)
+        self.assertEqual(staging._baseline, {})
 
-    def test_capture_baseline_skips_skip_dirs(self) -> None:
-        (self._work_dir / ".git").mkdir(parents=True, exist_ok=True)
-        self._write_file(".git/config", "[core]")
-        staging = FileStagingArea(self._work_dir)
-        git_config = (self._work_dir / ".git" / "config").resolve()
-        self.assertNotIn(git_config, staging._baseline)
+    # ── cross-directory output ledger ──
+
+    def test_cross_dir_create_listed_with_absolute_path(self) -> None:
+        with TemporaryDirectory() as other:
+            outside = Path(other) / "nested" / "out.txt"
+            staging = FileStagingArea(self._work_dir)
+            staging.stage_write(outside.resolve(), "outside content")
+            result = staging.commit()
+            self.assertEqual(result.files_changed, 1)
+            self.assertEqual(result.diffs[0].path, outside.resolve())
+            self.assertEqual(result.diffs[0].action, "create")
+            self.assertIn(str(outside.resolve()), result.summary)
+            staging.rollback()
+            self.assertFalse(outside.exists())
+            self.assertTrue(outside.parent.exists())
+
+    def test_cross_dir_modify_and_rollback(self) -> None:
+        with TemporaryDirectory() as other:
+            outside = Path(other) / "existing.txt"
+            outside.write_text("before", encoding="utf-8")
+            staging = FileStagingArea(self._work_dir)
+            staging.stage_write(outside.resolve(), "after")
+            result = staging.commit()
+            self.assertEqual(result.files_changed, 1)
+            self.assertEqual(result.diffs[0].action, "modify")
+            self.assertEqual(result.diffs[0].path, outside.resolve())
+            staging.rollback()
+            self.assertEqual(outside.read_text(encoding="utf-8"), "before")
 
     # ── observe_path ──
 

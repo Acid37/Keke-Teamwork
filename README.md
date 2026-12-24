@@ -47,7 +47,7 @@ KEKE_NO_COLOR=1 keke "任务"
 keke --version
 ```
 
-工作目录优先级：`-w` > 配置 `default_work_dir` > 当前目录。
+起始目录优先级：`-w` > 配置 `default_work_dir` > 当前目录。它只是相对路径基准与项目上下文扫描起点，不限制 Agent 访问范围——绝对路径和 `../` 均可自由访问。
 
 也可直接运行 `python -m backend.cli ...`。
 
@@ -57,7 +57,7 @@ keke --version
 
 - **工具**：`list_directory`、`find_files`、`grep_search`、`read_file`、`edit_file`、`write_file`、`run_console`
 - **编排**：单 `main` agent 直答，一条主链路完成所有任务
-- **安全**：命令风险分级（read_only / normal / dangerous）、路径边界守卫、文件变更暂存与回滚
+- **安全与产出**：命令风险分级（read_only / normal / dangerous）、`~/.keke-teamwork` 自保护目录、惰性产出账本（跨目录绝对路径清单与回滚）
 - **模型**：OpenAI 兼容（含 DeepSeek）、可选 Anthropic / Gemini；按 Agent 定义解析模型与上下文上限
 - **持久化**：会话、Agent 定义与配置保存在 `~/.keke-teamwork`
 
@@ -76,6 +76,8 @@ Agent 可通过 `permissions.max_command_risk` 收紧预算（如 `read_only` �
 ## JSON Lines 模式
 
 `--json` 下 stdout 每行一个合法 JSON 对象 `{"type": "...", "payload": {...}}`，初始化提示与日志一律走 stderr。主要事件：`agent.started`、`agent.text`、`agent.thinking`、`agent.completed`、`tool.call`、`files.changed`、`error`。
+
+`files.changed` 的 `files[]` 是本次任务的产出清单（`path` 为绝对路径，`action` 为 create / modify / delete），仅记录工具实际触及过的文件。
 
 `keke list --json` 直接输出会话数组，不需要配置 API Key。
 
