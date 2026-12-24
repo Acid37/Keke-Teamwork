@@ -17,11 +17,13 @@ class ToolCategory(str, Enum):
         file    — 文件读写和编辑（read_file, write_file, edit_file）
         search  — 只读搜索和发现（grep_search, find_files, list_directory）
         shell   — 执行 shell 命令（run_console）
+        memory  — 写入共享记忆（memory_note）
         mcp     — 预留 MCP 工具接入
     """
     file = "file"
     search = "search"
     shell = "shell"
+    memory = "memory"
     mcp = "mcp"
 
 

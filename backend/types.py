@@ -200,6 +200,7 @@ class ToolContext:
     agent_permissions: Any = None  # AgentPermissions | None
     broadcast: Callable[..., Awaitable[None]] | None = None
     interrupt_check: Callable[[], bool] | None = None
+    memory_store: Any = None  # MemoryStore | None（避免循环导入）
 
 
 # ─── Agent 定义 ───

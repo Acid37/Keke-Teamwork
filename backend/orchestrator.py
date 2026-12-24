@@ -14,6 +14,7 @@ from backend.agent import Agent
 from backend.agent_store import AgentStore
 from backend.config import AppConfig
 from backend.context_builder import build_project_context
+from backend.memory import MemoryStore
 from backend.model_resolver import ModelResolver
 from backend.prompt_builder import build_system_prompt
 from backend.repo_map import build_repo_map
@@ -46,6 +47,7 @@ class AgentOrchestrator:
         self._permission_managers = permission_managers
         self._model_resolver = ModelResolver(config, llm, llm_factory=llm_factory)
         self._title_service = TitleService(config, session_store, llm)
+        self._memory = MemoryStore(config.data_dir)
         # 持有后台标题任务引用，避免单次 CLI 进程退出前被 GC 或来不及落盘
         self._title_tasks: set[asyncio.Task] = set()
 
@@ -147,6 +149,7 @@ class AgentOrchestrator:
             permission_mgr=permission_mgr,
             agent_permissions=agent_def.permissions if agent_def else None,
             broadcast=broadcast, interrupt_check=lambda: session.interrupt_requested,
+            memory_store=self._memory,
         )
 
     def _create_agent(self, llm, agent_def, effective_model, session) -> Agent:
@@ -155,7 +158,8 @@ class AgentOrchestrator:
                      max_tool_rounds=agent_def.max_tool_rounds,
                      agent_id=agent_def.agent_id, role=agent_def.role, agent_name=agent_def.name)
         agent.tools = resolve_tools(agent_def.tools) if agent_def.tools else ALL_TOOLS
-        agent.system_prompt = agent_def.system_prompt if agent_def.system_prompt else build_system_prompt(session, agent_def)
+        agent.system_prompt = agent_def.system_prompt if agent_def.system_prompt else build_system_prompt(
+            session, agent_def, self._memory)
         return agent
 
     async def _finalize_success(self, session, result, staging, broadcast, aid, aname, arole) -> None:
@@ -165,6 +169,10 @@ class AgentOrchestrator:
         session.phase = Phase.READY
 
         commit = staging.commit()
+        try:
+            self._memory.observe_commit(session.id, commit)
+        except Exception:
+            logger.debug("记忆提炼失败", exc_info=True)
         if commit.files_changed and session.auto_review:
             await broadcast("files.changed", {
                 "summary": commit.summary, "combined_diff": commit.combined_diff,

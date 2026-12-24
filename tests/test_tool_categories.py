@@ -54,9 +54,19 @@ class ToolCategoryTests(unittest.TestCase):
         """mcp 分类为保留分类，目前应无任何工具。"""
         self.assertEqual(len(tools_in_category(ToolCategory.mcp)), 0)
 
-    def test_write_categories_are_file_and_shell(self) -> None:
-        """只有 file 和 shell 分类被视为可写。"""
-        self.assertEqual(WRITE_CATEGORIES, frozenset({ToolCategory.file, ToolCategory.shell}))
+    def test_write_categories_are_file_shell_and_memory(self) -> None:
+        """file、shell 与 memory 分类被视为可写。"""
+        self.assertEqual(
+            WRITE_CATEGORIES,
+            frozenset({ToolCategory.file, ToolCategory.shell, ToolCategory.memory}),
+        )
+
+    def test_memory_tools_registered(self) -> None:
+        """memory_search 只读，memory_note 可写。"""
+        self.assertIn("memory_search", tools_in_category(ToolCategory.search))
+        self.assertIn("memory_note", tools_in_category(ToolCategory.memory))
+        self.assertTrue(is_read_only_tool_set(["memory_search"]))
+        self.assertFalse(is_read_only_tool_set(["memory_note"]))
 
     def test_is_read_only_tool_set_with_search_tools(self) -> None:
         """仅包含 search 分类工具的工具集为只读。"""

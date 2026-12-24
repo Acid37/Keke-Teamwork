@@ -27,6 +27,7 @@ _DEFAULT_AGENTS: list[dict] = [
         "tools": [
             "read_file", "write_file", "edit_file",
             "run_console", "grep_search", "find_files", "list_directory",
+            "memory_search", "memory_note",
         ],
         "max_tool_rounds": 50,
         "max_context": None,
@@ -94,6 +95,15 @@ class AgentStore:
                         "Merged missing default agents: %s",
                         [m["agent_id"] for m in missing],
                     )
+                # 渐进迁移：默认 main 角色补齐新增的基础设施工具，不改动用户自定义角色
+                main_def = self._agents.get("main")
+                default_tools = _DEFAULT_AGENTS[0]["tools"]
+                if main_def is not None and any(t not in main_def.tools for t in default_tools):
+                    for t in default_tools:
+                        if t not in main_def.tools:
+                            main_def.tools.append(t)
+                    self._persist()
+                    logger.info("Merged missing default tools into main agent")
                 logger.info("Loaded %d agents from %s", len(self._agents), self._file)
             except Exception:
                 logger.warning("加载 agents.json 失败，使用默认值", exc_info=True)

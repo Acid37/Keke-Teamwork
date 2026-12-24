@@ -6,6 +6,7 @@ from backend.tools.console import ConsoleTool
 from backend.tools.grep import GrepTool
 from backend.tools.find import FindTool
 from backend.tools.ls import LsTool
+from backend.tools.memory import MemorySearchTool, MemoryNoteTool
 
 ALL_TOOLS = [
     ReadTool,
@@ -15,6 +16,8 @@ ALL_TOOLS = [
     GrepTool,
     FindTool,
     LsTool,
+    MemorySearchTool,
+    MemoryNoteTool,
 ]
 
 # 工具名 → 类映射，用于解析 Agent 工具列表
@@ -31,6 +34,7 @@ CATEGORY_TOOLS: dict[ToolCategory, frozenset[str]] = {
 WRITE_CATEGORIES: frozenset[ToolCategory] = frozenset({
     ToolCategory.file,
     ToolCategory.shell,
+    ToolCategory.memory,
 })
 
 
