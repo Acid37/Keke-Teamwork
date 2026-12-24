@@ -10,7 +10,7 @@ from backend.safety.command_risk import CommandRisk, classify_command
 
 
 class PermissionManager:
-    """通过 WebSocket 请求用户审批 shell 命令。
+    """在 CLI 中请求用户审批 shell 命令。
 
     风险分级：
     - read_only: 自动放行（无需用户确认）

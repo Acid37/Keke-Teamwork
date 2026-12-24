@@ -416,7 +416,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if not config.api_key:
         print(
             f"  {colorize('✗ ERROR', phase_color('error'))} API key 未配置。"
-            f"请通过 Web UI 配置或设置 CT_API_KEY 环境变量。",
+            f"请设置 CT_API_KEY 环境变量或在 ~/.keke-teamwork/config.json 中配置。",
             file=sys.stderr,
         )
         return 1
