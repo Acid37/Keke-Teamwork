@@ -14,6 +14,7 @@ from backend.cli import (
     _list_sessions_json,
     _make_console_broadcast,
     _make_json_broadcast,
+    _make_print_broadcast,
 )
 from backend.cli_display import set_color_enabled
 from backend.config import AppConfig
@@ -170,7 +171,7 @@ class TestCliArgs:
 
     @staticmethod
     def _args(**overrides):
-        base = dict(task=None, work_dir=".", yolo=False, json=False)
+        base = dict(task=None, work_dir=".", yolo=False, json=False, print_mode=False, session=None)
         base.update(overrides)
         return Namespace(**base)
 
@@ -223,3 +224,130 @@ class TestCliArgs:
         assert cli._resolve_work_dir(None, cfg) == default_dir.resolve()
         assert cli._resolve_work_dir(str(explicit_dir), cfg) == explicit_dir.resolve()
         assert cli._resolve_work_dir(None, AppConfig()) == tmp_path.resolve()
+
+
+class TestPrintBroadcast:
+    """headless `-p` 模式：stdout 仅最终答案，过程与产出清单走 stderr。"""
+
+    def test_accumulates_text_without_stdout(self, capsys):
+        chunks: list[str] = []
+        b = _make_print_broadcast(chunks)
+        _emit(b, "agent.started", {"agent_name": "main"})
+        _emit(b, "agent.text", {"text": "第一部分", "is_final": False})
+        _emit(b, "agent.text", {"text": "第二部分", "is_final": True})
+        assert "".join(chunks) == "第一部分第二部分"
+        assert capsys.readouterr().out == ""
+
+    def test_files_and_errors_go_to_stderr(self, capsys):
+        chunks: list[str] = []
+        b = _make_print_broadcast(chunks)
+        _emit(b, "files.changed", {"files": [
+            {"action": "create", "path": "/tmp/out.txt"},
+        ]})
+        _emit(b, "error", {"message": "出错了"})
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "create /tmp/out.txt" in captured.err
+        assert "出错了" in captured.err
+
+    @pytest.mark.asyncio
+    async def test_print_mode_conflicts_with_json(self, monkeypatch, capsys, tmp_path):
+        self_args = TestCliArgs()
+        self_args._load_config(monkeypatch, tmp_path)
+        code = await cli._run_cli(
+            self_args._args(task="任务", print_mode=True, json=True))
+        assert code == 2
+        assert "-p" in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_print_mode_without_task_returns_2(self, monkeypatch, capsys, tmp_path):
+        self_args = TestCliArgs()
+        self_args._load_config(monkeypatch, tmp_path)
+        code = await cli._run_cli(self_args._args(print_mode=True))
+        assert code == 2
+        assert "-p" in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_run_single_once_stdout_only_final_answer(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        async def _fake_message(config, task_text, work_dir, yolo, session,
+                                *, broadcast_factory, quiet=False):
+            b = broadcast_factory()
+            await b("agent.started", {"agent_name": "main"})
+            await b("agent.text", {"text": "最终答案", "is_final": True})
+            await b("files.changed", {"files": [
+                {"action": "create", "path": str(tmp_path / "out.txt")},
+            ]})
+            return Session(id="s-print", work_dir=work_dir, phase=Phase.READY)
+
+        monkeypatch.setattr(cli, "_run_single_agent_message", _fake_message)
+        args = TestCliArgs._args(task="任务", print_mode=True, work_dir=str(tmp_path))
+        config = AppConfig(data_dir=tmp_path)
+        code = await cli._run_single_agent_once(args, config)
+        captured = capsys.readouterr()
+        assert code == 0
+        assert captured.out == "最终答案"
+        assert "起始目录" in captured.err
+        assert "create " in captured.err
+
+
+class TestSessionReuse:
+    """--session 让单次模式跨进程保持对话上下文。"""
+
+    @pytest.mark.asyncio
+    async def test_invalid_session_id_rejected(self, monkeypatch, capsys, tmp_path):
+        TestCliArgs()._load_config(monkeypatch, tmp_path)
+        code = await cli._run_cli(
+            TestCliArgs._args(task="任务", session="../escape"))
+        assert code == 2
+        assert "--session" in capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_creates_and_reuses_session(self, monkeypatch, tmp_path):
+        config = AppConfig(data_dir=tmp_path)
+        seen: list[Session] = []
+
+        async def _fake_message(config_arg, task_text, work_dir, yolo, session,
+                                *, broadcast_factory, quiet=False):
+            if session is not None:
+                session.messages.append({"role": "user", "content": task_text})
+                session.messages.append({"role": "assistant", "content": "回复:" + task_text})
+                session.phase = Phase.READY
+                SessionStore(config_arg.data_dir).save(session)
+                seen.append(session)
+            return session or Session(id="tmp", work_dir=work_dir, phase=Phase.READY)
+
+        monkeypatch.setattr(cli, "_run_single_agent_message", _fake_message)
+        args = TestCliArgs._args(task="第一句", print_mode=True, work_dir=None, session="th-abc1")
+        assert await cli._run_single_agent_once(args, config) == 0
+        assert seen[0].id == "th-abc1"
+        assert len(seen[0].messages) == 2
+
+        args2 = TestCliArgs._args(task="第二句", print_mode=True, work_dir=None, session="th-abc1")
+        assert await cli._run_single_agent_once(args2, config) == 0
+        assert seen[1].id == "th-abc1"
+        assert [m["content"] for m in seen[1].messages if m["role"] == "user"] == ["第一句", "第二句"]
+
+    @pytest.mark.asyncio
+    async def test_reused_session_never_inherits_yolo(self, monkeypatch, tmp_path):
+        config = AppConfig(data_dir=tmp_path)
+        store = SessionStore(config.data_dir)
+        store.save(Session(
+            id="th-yolo", work_dir=tmp_path, phase=Phase.READY,
+            yolo_mode=True, solo_mode=True, title="",
+        ))
+        captured: dict = {}
+
+        async def _fake_message(config_arg, task_text, work_dir, yolo, session,
+                                *, broadcast_factory, quiet=False):
+            captured["yolo"] = session.yolo_mode
+            captured["work_dir"] = session.work_dir
+            return session
+
+        monkeypatch.setattr(cli, "_run_single_agent_message", _fake_message)
+        args = TestCliArgs._args(task="干活", print_mode=True, work_dir=None, session="th-yolo")
+        assert await cli._run_single_agent_once(args, config) == 0
+        assert captured["yolo"] is False
+        assert captured["work_dir"] == tmp_path.resolve()
+

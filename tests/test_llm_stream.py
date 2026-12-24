@@ -154,3 +154,39 @@ class TestAgentSystemPrompt:
         messages = llm.calls[0]["messages"]
         assert messages[0] == {"role": "system", "content": "你是编程助手"}
         assert messages[1] == {"role": "user", "content": "hello"}
+
+    def test_final_reply_is_recorded_in_result_messages(self):
+        """多轮续聊必须把最终助手回复写回消息历史。"""
+        llm = _FakeLLM([StreamEvent(text_delta="已记住"), StreamEvent(finish=True)])
+        agent = Agent(llm)
+        agent.system_prompt = "你是编程助手"
+        history = [{"role": "user", "content": "记住暗号979"}]
+
+        result = asyncio.run(agent.run("记住暗号979", existing_messages=history, max_tool_rounds=3))
+
+        assert result.messages[-1] == {"role": "assistant", "content": "已记住"}
+        assert result.text == "已记住"
+
+    def test_second_turn_receives_full_history(self):
+        """第二轮调用时，上一轮问答与本轮用户消息都要送达模型。"""
+        llm1 = _FakeLLM([StreamEvent(text_delta="已记住", finish=True)])
+        agent1 = Agent(llm1)
+        agent1.system_prompt = "你是编程助手"
+        first = asyncio.run(agent1.run("记住979", max_tool_rounds=3))
+
+        llm2 = _FakeLLM([StreamEvent(text_delta="979", finish=True)])
+        agent2 = Agent(llm2)
+        agent2.system_prompt = "你是编程助手"
+        second = asyncio.run(agent2.run(
+            "暗号是什么",
+            existing_messages=first.messages + [{"role": "user", "content": "暗号是什么"}],
+            max_tool_rounds=3))
+
+        sent = llm2.calls[0]["messages"]
+        assert [(m["role"], m["content"]) for m in sent] == [
+            ("system", "你是编程助手"),
+            ("user", "记住979"),
+            ("assistant", "已记住"),
+            ("user", "暗号是什么"),
+        ]
+        assert second.text == "979"

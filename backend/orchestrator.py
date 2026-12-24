@@ -110,7 +110,7 @@ class AgentOrchestrator:
         try:
             result = await agent.run(
                 user_message=text, tool_context=tool_context,
-                existing_messages=list(session.messages[:-1]),
+                existing_messages=list(session.messages),
                 max_tool_rounds=agent_def.max_tool_rounds, context_limit=context_limit,
                 on_text=lambda t: broadcast("agent.text", {
                     "text": t, "source": arole, "is_final": False,

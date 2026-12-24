@@ -38,6 +38,9 @@ keke
 keke list
 keke list --json
 
+# headless 一次性执行（stdout 仅最终答案，产出清单与过程走 stderr）
+keke -p "任务"
+
 # JSON Lines 事件流（供脚本 / 定时任务消费，stdout 仅输出事件）
 keke "任务" --json
 
@@ -80,6 +83,8 @@ Agent 可通过 `permissions.max_command_risk` 收紧预算（如 `read_only` �
 `files.changed` 的 `files[]` 是本次任务的产出清单（`path` 为绝对路径，`action` 为 create / modify / delete），仅记录工具实际触及过的文件。
 
 `keke list --json` 直接输出会话数组，不需要配置 API Key。
+
+`-p` / `--print` 是 headless 模式：stdout 只给最终答复（可直接 `result=$(keke -p "任务")`），起始目录、产出清单与错误走 stderr；成功退出码 0、失败非 0。与 `--json` 互斥——需要机器解析完整事件流与结构化产出清单时用 `--json`，只要答案时用 `-p`。
 
 ## 配置
 

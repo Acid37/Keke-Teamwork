@@ -166,6 +166,7 @@ class Agent:
                             "content": f"[User Guidance]\n{guidance_text}",
                         })
                         continue
+                messages.append({"role": "assistant", "content": round_text})
                 break  # No tools, no guidance → done
 
             # ── Has tool calls → execute them ──

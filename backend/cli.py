@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from importlib.metadata import PackageNotFoundError, version as package_version
 import shutil
 import sys
@@ -312,6 +313,31 @@ def _make_console_broadcast():
     return _ConsoleBroadcast()
 
 
+def _make_print_broadcast(chunks: list[str]):
+    """headless `-p` 模式的广播闭包：累积最终文本，过程与产出清单走 stderr。
+
+    stdout 保持纯净，只包含模型的最终答复；`chunks` 由调用方在任务结束后
+    一次性写到 stdout，便于 ``result=$(keke -p "任务")`` 这类脚本直接消费。
+    """
+
+    async def broadcast(event_type: str, payload: dict) -> None:
+        if event_type == "agent.text":
+            text = payload.get("text", "")
+            if isinstance(text, str) and text:
+                chunks.append(text)
+        elif event_type == "files.changed":
+            files = payload.get("files", [])
+            if files:
+                print(f"  产出清单: {len(files)} 个文件", file=sys.stderr, flush=True)
+                for f in files:
+                    print(f"    {f.get('action', '?')} {f.get('path', '')}",
+                          file=sys.stderr, flush=True)
+        elif event_type == "error":
+            print(f"  ERROR: {payload.get('message', '')}", file=sys.stderr, flush=True)
+
+    return broadcast
+
+
 def _make_json_broadcast():
     """创建一个把执行事件按 JSON Lines 输出到 stdout 的广播闭包。
 
@@ -462,6 +488,16 @@ async def _run_cli(args: argparse.Namespace) -> int:
         print("  --json 需要配合任务描述或 list 使用", file=sys.stderr)
         return 2
 
+    if args.print_mode and args.json:
+        print("  -p 与 --json 不能同时使用", file=sys.stderr)
+        return 2
+    if args.print_mode and not args.task:
+        print("  -p 需要配合任务描述使用", file=sys.stderr)
+        return 2
+    if args.session is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.session):
+        print("  --session 仅允许字母、数字、下划线和连字符（1-64 字符）", file=sys.stderr)
+        return 2
+
     # ── list 子命令（不需要 API key；交互模式内仍用 /list）──
     if args.task in ("list", "/list"):
         return _list_sessions_json(config) if args.json else _list_sessions(config)
@@ -537,14 +573,49 @@ async def _run_single_agent_once(
         )
         return 1
 
+    session = None
+    if args.session:
+        store = SessionStore(config.data_dir)
+        session = store.load(args.session)
+        if session is None:
+            session = Session(
+                id=args.session,
+                work_dir=work_dir,
+                phase=Phase.INIT,
+                yolo_mode=args.yolo,
+                auto_review=True,
+                solo_mode=True,
+                title="",
+            )
+        elif args.work_dir:
+            session.work_dir = work_dir
+        else:
+            work_dir = session.work_dir
+        session.interrupt_requested = False
+        session.yolo_mode = args.yolo
+
     if args.json:
         print(f"  工作目录: {work_dir}", file=sys.stderr, flush=True)
+    if args.print_mode:
+        print(f"  起始目录: {work_dir}", file=sys.stderr, flush=True)
+
+    print_chunks: list[str] = []
+
+    def _broadcast_factory():
+        if args.print_mode:
+            return _make_print_broadcast(print_chunks)
+        if args.json:
+            return _make_json_broadcast()
+        return _make_console_broadcast()
 
     session = await _run_single_agent_message(
-        config, args.task, work_dir, args.yolo, None,
-        broadcast_factory=_make_json_broadcast if args.json else _make_console_broadcast,
-        quiet=args.json,
+        config, args.task, work_dir, args.yolo, session,
+        broadcast_factory=_broadcast_factory,
+        quiet=args.json or args.print_mode,
     )
+    if args.print_mode:
+        sys.stdout.write("".join(print_chunks))
+        sys.stdout.flush()
     return 0 if session.phase in (Phase.READY, Phase.COMPLETED) else 1
 
 
@@ -635,6 +706,8 @@ def main() -> None:
             "  keke \"实现用户登录功能\"                      # 默认当前目录\n"
             "  keke \"修复 bug\" -w /path/to/project --yolo   # 指定目录 + 放行高危\n"
             "  keke \"任务\" --json                           # JSON Lines 事件流\n"
+            "  keke -p \"任务\"                               # 仅回最终答案，产出清单走 stderr\n"
+            "  keke -p \"继续\" --session th-123               # 复用指定会话，保持上下文\n"
             "  keke list                                     # 列出会话\n"
             "  keke                                          # 交互模式\n\n"
             "环境变量: KEKE_NO_COLOR=1 禁用彩色；KEKE_VERBOSE=1 开启 DEBUG 日志\n"
@@ -661,6 +734,18 @@ def main() -> None:
         "--json",
         action="store_true",
         help="输出 JSON Lines 事件流到 stdout（提示与日志走 stderr）",
+    )
+    parser.add_argument(
+        "-p", "--print",
+        dest="print_mode",
+        action="store_true",
+        help="headless 模式：stdout 仅输出最终答案，过程与产出清单走 stderr",
+    )
+    parser.add_argument(
+        "--session",
+        default=None,
+        metavar="ID",
+        help="单次模式复用或新建指定 ID 的会话（保持多轮上下文）",
     )
     try:
         pkg_ver = package_version("keke-teamwork")
