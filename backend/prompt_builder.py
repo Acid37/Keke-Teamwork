@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from backend.memory import MAX_INJECT_CHARS, MemoryStore
 from backend.types import AgentDefinition, Session
 
@@ -37,9 +39,10 @@ def _memory_block(session: Session, memory_store: MemoryStore | None) -> str:
     entries = memory_store.search(query, max_chars=MAX_INJECT_CHARS)
     if not entries:
         return ""
-    lines = ["相关记忆（跨任务共享，按来源定信任；需要更多可用 memory_search）："]
+    lines = ["相关记忆（跨任务共享，按来源定信任与新旧排序；需要更多可用 memory_search）："]
     for e in entries:
-        lines.append(f"- [{e.id}] ({e.trust}, scope={e.scope}) {e.subject}: {e.body}")
+        stamp = datetime.fromtimestamp(e.created_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines.append(f"- [{e.id}] ({e.trust}, scope={e.scope}, {stamp}) {e.subject}: {e.body}")
     lines.append("")
     return "\n".join(lines) + "\n"
 
