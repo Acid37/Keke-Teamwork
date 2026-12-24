@@ -1,7 +1,6 @@
 """per-agent 细粒度权限测试。
 
-覆盖：AgentPermissions 序列化、路径权限检查、
-命令风险预算、委派/ handoff 控制。
+覆盖：AgentPermissions 序列化、路径权限检查、命令风险预算。
 """
 
 import asyncio
@@ -29,16 +28,12 @@ class AgentPermissionsSerializationTests(unittest.TestCase):
             allowed_paths=["src/**"],
             denied_paths=["**/*.secret.*"],
             max_command_risk="read_only",
-            allow_delegation=False,
-            allow_handoff=True,
         )
         d = perms.to_dict()
         restored = AgentPermissions.from_dict(d)
         self.assertEqual(restored.allowed_paths, ["src/**"])
         self.assertEqual(restored.denied_paths, ["**/*.secret.*"])
         self.assertEqual(restored.max_command_risk, "read_only")
-        self.assertFalse(restored.allow_delegation)
-        self.assertTrue(restored.allow_handoff)
 
     def test_permissions_from_dict_none(self) -> None:
         self.assertIsNone(AgentPermissions.from_dict(None))
@@ -49,15 +44,11 @@ class AgentPermissionsSerializationTests(unittest.TestCase):
             name="测试",
             role="tester",
             tools=["read_file", "grep_search"],
-            permissions=AgentPermissions(
-                max_command_risk="read_only",
-                allow_delegation=False,
-            ),
+            permissions=AgentPermissions(max_command_risk="read_only"),
         )
         d = agent.to_dict()
         restored = AgentDefinition.from_dict(d)
         self.assertEqual(restored.permissions.max_command_risk, "read_only")
-        self.assertFalse(restored.permissions.allow_delegation)
 
     def test_agent_definition_roundtrip_without_permissions(self) -> None:
         agent = AgentDefinition(
@@ -88,8 +79,6 @@ class AgentPermissionsSerializationTests(unittest.TestCase):
         self.assertIsNone(perms.allowed_paths)
         self.assertIsNone(perms.denied_paths)
         self.assertEqual(perms.max_command_risk, "dangerous")
-        self.assertTrue(perms.allow_delegation)
-        self.assertTrue(perms.allow_handoff)
 
 
 # ─── 路径权限检查 ───
@@ -203,13 +192,11 @@ class PermissionManagerBudgetTests(unittest.TestCase):
     """PermissionManager.check() 的 max_command_risk 预算参数。"""
 
     def setUp(self) -> None:
-        self.pm = PermissionManager(
-            broadcast=lambda e, d: None,  # type: ignore[arg-type]
-        )
+        self.pm = PermissionManager()
 
     def test_default_budget_allows_normal(self) -> None:
         """默认 max_command_risk=dangerous，允许 normal 命令。"""
-        self.assertEqual(self.pm.check("npm install"), "needs_approval")
+        self.assertEqual(self.pm.check("npm install"), "allow")
 
     def test_read_only_budget_allows_read_only(self) -> None:
         """max_command_risk=read_only 应允许 read_only 命令。"""
@@ -235,40 +222,18 @@ class PermissionManagerBudgetTests(unittest.TestCase):
             self.pm.check("rm -rf /", max_command_risk="normal"), "deny"
         )
 
-    def test_dangerous_budget_needs_approval_for_dangerous(self) -> None:
-        """max_command_risk=dangerous 应允许 dangerous 命令走审批。"""
+    def test_dangerous_budget_denies_dangerous_without_yolo(self) -> None:
+        """max_command_risk=dangerous 且非 YOLO 时拒绝高危命令。"""
         self.assertEqual(
             self.pm.check("rm -rf /", max_command_risk="dangerous"),
-            "needs_approval",
+            "deny",
         )
 
-
-# ─── 异步审批流程不受影响 ───
-
-
-class PermissionManagerAsyncTests(unittest.TestCase):
-    """审批相关的异步方法不受风险预算影响。"""
-
-    def setUp(self) -> None:
-        self.pm = PermissionManager(
-            broadcast=lambda e, d: None,  # type: ignore[arg-type]
-            yolo_mode=False,
-        )
-
-    def test_yolo_allows_normal(self) -> None:
-        pm = PermissionManager(
-            broadcast=lambda e, d: None,  # type: ignore[arg-type]
-            yolo_mode=True,
-        )
+    def test_dangerous_budget_allows_dangerous_in_yolo(self) -> None:
+        """max_command_risk=dangerous 且 YOLO 时放行高危命令。"""
+        pm = PermissionManager(yolo_mode=True)
         self.assertEqual(pm.check("npm install"), "allow")
-
-    def test_dangerous_always_needs_approval(self) -> None:
-        """危险命令即使在 YOLO 模式下也需要审批。"""
-        pm = PermissionManager(
-            broadcast=lambda e, d: None,  # type: ignore[arg-type]
-            yolo_mode=True,
-        )
-        self.assertEqual(pm.check("rm -rf /"), "needs_approval")
+        self.assertEqual(pm.check("rm -rf /"), "allow")
 
 
 # ─── 内置 Agent 权限预设 ───
@@ -302,7 +267,7 @@ class BuiltinAgentPermissionsTests(unittest.TestCase):
         agent_ids = [a.agent_id for a in store.list_agents()]
         self.assertEqual(agent_ids, ["main"])
         main = store.get_agent("main")
-        # main 拥有全部工具（含 delegate_agent），可自行决定是否内部委派
-        self.assertIn("delegate_agent", main.tools)
+        # main 拥有全部内置工具
+        self.assertEqual(len(main.tools), 7)
         self.assertIn("write_file", main.tools)
         self.assertIn("run_console", main.tools)

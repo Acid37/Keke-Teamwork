@@ -50,10 +50,6 @@ class ToolCategoryTests(unittest.TestCase):
         """shell 分类应包含 run_console。"""
         self.assertIn("run_console", tools_in_category(ToolCategory.shell))
 
-    def test_coding_category_contains_delegate(self) -> None:
-        """coding 分类应包含 delegate_agent。"""
-        self.assertIn("delegate_agent", tools_in_category(ToolCategory.coding))
-
     def test_mcp_category_is_empty_for_now(self) -> None:
         """mcp 分类为保留分类，目前应无任何工具。"""
         self.assertEqual(len(tools_in_category(ToolCategory.mcp)), 0)
@@ -74,10 +70,6 @@ class ToolCategoryTests(unittest.TestCase):
         """包含 shell 工具的工具集不是只读。"""
         self.assertFalse(is_read_only_tool_set(["read_file", "run_console"]))
 
-    def test_is_read_only_tool_set_with_coding_tool(self) -> None:
-        """仅 delegate_agent（coding 分类）为只读（无副作用）。"""
-        self.assertTrue(is_read_only_tool_set(["delegate_agent"]))
-
     def test_is_read_only_tool_set_empty(self) -> None:
         """空工具集显然为只读。"""
         self.assertTrue(is_read_only_tool_set([]))
@@ -89,7 +81,7 @@ class ToolCategoryTests(unittest.TestCase):
         self.assertTrue(has_write_tool(["run_console"]))
 
     def test_has_write_tool_without_write(self) -> None:
-        self.assertFalse(has_write_tool(["read_file", "grep_search", "delegate_agent"]))
+        self.assertFalse(has_write_tool(["read_file", "grep_search"]))
 
     def test_resolve_tools_returns_classes(self) -> None:
         """resolve_tools 应对已知名称返回 Tool 子类。"""

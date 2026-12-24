@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
 
 from backend.session import SessionStore
 from backend.safety.file_staging import FileStagingArea
@@ -493,11 +491,10 @@ class EditToolTests(IsolatedAsyncioTestCase):
 # ═══════════════════════════════════════════════════════════════════
 
 class PermissionManagerTests(unittest.TestCase):
-    """验证命令审批：风险分级、YOLO 模式、超时、预算约束。"""
+    """验证命令风险策略：风险分级、YOLO 模式、预算约束。"""
 
     def setUp(self) -> None:
-        self._broadcast = AsyncMock()
-        self._pm = PermissionManager(broadcast=self._broadcast, yolo_mode=False)
+        self._pm = PermissionManager(yolo_mode=False)
 
     # ── check() basic ──
 
@@ -510,21 +507,16 @@ class PermissionManagerTests(unittest.TestCase):
         self.assertEqual(self._pm.check("git status"), "allow")
         self.assertEqual(self._pm.check("echo hello"), "allow")
 
-    def test_normal_commands_need_approval_no_yolo(self) -> None:
-        self.assertEqual(self._pm.check("git add ."), "needs_approval")
-        self.assertEqual(self._pm.check("npm install"), "needs_approval")
+    def test_normal_commands_allow_without_yolo(self) -> None:
+        self.assertEqual(self._pm.check("git add ."), "allow")
+        self.assertEqual(self._pm.check("npm install"), "allow")
 
-    def test_normal_commands_allow_in_yolo(self) -> None:
-        pm = PermissionManager(broadcast=self._broadcast, yolo_mode=True)
-        self.assertEqual(pm.check("git add ."), "allow")
-        self.assertEqual(pm.check("npm install"), "allow")
+    def test_dangerous_commands_deny_without_yolo(self) -> None:
+        self.assertEqual(self._pm.check("rm -rf /tmp/foo"), "deny")
 
-    def test_dangerous_commands_always_need_approval(self) -> None:
-        # 非 YOLO
-        self.assertEqual(self._pm.check("rm -rf /tmp/foo"), "needs_approval")
-        # YOLO 也不行
-        pm = PermissionManager(broadcast=self._broadcast, yolo_mode=True)
-        self.assertEqual(pm.check("rm -rf /tmp/foo"), "needs_approval")
+    def test_dangerous_commands_allow_in_yolo(self) -> None:
+        pm = PermissionManager(yolo_mode=True)
+        self.assertEqual(pm.check("rm -rf /tmp/foo"), "allow")
 
     # ── max_command_risk budget ──
 
@@ -549,11 +541,19 @@ class PermissionManagerTests(unittest.TestCase):
             "deny",
         )
 
-    def test_dangerous_budget_allows_dangerous(self) -> None:
-        """风险预算为 dangerous → dangerous 命令走审批（非直接 deny）。"""
+    def test_dangerous_budget_denies_dangerous_without_yolo(self) -> None:
+        """风险预算为 dangerous 且非 YOLO → dangerous 命令被拒。"""
         self.assertEqual(
             self._pm.check("rm -rf /tmp/foo", max_command_risk="dangerous"),
-            "needs_approval",
+            "deny",
+        )
+
+    def test_dangerous_budget_allows_dangerous_in_yolo(self) -> None:
+        """风险预算为 dangerous 且 YOLO → dangerous 命令放行。"""
+        pm = PermissionManager(yolo_mode=True)
+        self.assertEqual(
+            pm.check("rm -rf /tmp/foo", max_command_risk="dangerous"),
+            "allow",
         )
 
     def test_unknown_risk_label_treated_as_normal(self) -> None:
@@ -564,102 +564,9 @@ class PermissionManagerTests(unittest.TestCase):
     # ── set_yolo_mode ──
 
     def test_set_yolo_mode_changes_behavior(self) -> None:
-        self.assertEqual(self._pm.check("git add ."), "needs_approval")
+        self.assertEqual(self._pm.check("rm -rf /tmp/foo"), "deny")
         self._pm.set_yolo_mode(True)
-        self.assertEqual(self._pm.check("git add ."), "allow")
-
-    # ── resolve ──
-
-    def test_resolve_unknown_request_id_returns_false(self) -> None:
-        self.assertFalse(self._pm.resolve("no-such-id", True))
-
-    def test_resolve_already_resolved_returns_false(self) -> None:
-        """同一个 request 不能被 resolve 两次。"""
-        self.assertFalse(self._pm.resolve("no-such-id", True))
-        # 再次调用仍为 False
-        self.assertFalse(self._pm.resolve("no-such-id", False))
-
-    # ── request_approval timeout ──
-
-    def test_request_approval_timeout_returns_false(self) -> None:
-        """超时未被 resolve 的请求返回 False。"""
-        pm = PermissionManager(
-            broadcast=self._broadcast,
-            yolo_mode=False,
-            timeout_seconds=0,  # 立即超时
-        )
-        result = asyncio.run(pm.request_approval("git add ."))
-        self.assertFalse(result)
-
-    def test_request_approval_yolo_auto_approves_normal(self) -> None:
-        """YOLO 模式下普通命令自动批准，不广播。"""
-        pm = PermissionManager(broadcast=self._broadcast, yolo_mode=True)
-        result = asyncio.run(pm.request_approval("git add ."))
-        self.assertTrue(result)
-        self._broadcast.assert_not_called()
-
-    def test_request_approval_yolo_still_awaits_dangerous(self) -> None:
-        """YOLO 模式下高危命令仍需审批。"""
-        pm = PermissionManager(
-            broadcast=self._broadcast,
-            yolo_mode=True,
-            timeout_seconds=0,  # 立即超时 → False
-        )
-        result = asyncio.run(pm.request_approval("rm -rf /tmp/foo"))
-        self.assertFalse(result)
-        self._broadcast.assert_called_once()
-
-    def test_request_approval_broadcasts_and_waits(self) -> None:
-        """正常审批流程：广播 + 等待 resolve。"""
-        pm = PermissionManager(broadcast=self._broadcast, yolo_mode=False)
-
-        async def approve_after_broadcast() -> bool:
-            # 创建一个 task 在广播后 resolve
-            task = asyncio.create_task(pm.request_approval("git add ."))
-            # 给广播一点时间
-            await asyncio.sleep(0.01)
-            # 从广播调用中提取 request_id 然后 resolve
-            call_args = self._broadcast.call_args
-            if call_args:
-                payload = call_args[0][1]
-                pm.resolve(payload["request_id"], True)
-            return await task
-
-        result = asyncio.run(approve_after_broadcast())
-        self.assertTrue(result)
-        self._broadcast.assert_called()
-
-    def test_request_approval_can_be_rejected(self) -> None:
-        """用户拒绝审批。"""
-        pm = PermissionManager(broadcast=self._broadcast, yolo_mode=False)
-
-        async def reject_after_broadcast() -> bool:
-            task = asyncio.create_task(pm.request_approval("git add ."))
-            await asyncio.sleep(0.01)
-            call_args = self._broadcast.call_args
-            if call_args:
-                payload = call_args[0][1]
-                pm.resolve(payload["request_id"], False)
-            return await task
-
-        result = asyncio.run(reject_after_broadcast())
-        self.assertFalse(result)
-
-    def test_broadcast_includes_risk_level_in_payload(self) -> None:
-        """广播的 approval.request 应携带 risk_level。"""
-        pm = PermissionManager(
-            broadcast=self._broadcast,
-            yolo_mode=False,
-            timeout_seconds=0,
-        )
-        asyncio.run(pm.request_approval("rm -rf /tmp/foo"))
-        call_args = self._broadcast.call_args
-        self.assertIsNotNone(call_args)
-        event_type, payload = call_args[0]
-        self.assertEqual(event_type, "approval.request")
-        self.assertEqual(payload["risk_level"], "dangerous")
-        self.assertIn("request_id", payload)
-        self.assertIn("command", payload)
+        self.assertEqual(self._pm.check("rm -rf /tmp/foo"), "allow")
 
 
 if __name__ == "__main__":

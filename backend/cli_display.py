@@ -118,7 +118,6 @@ _ROLE_COLORS: dict[str, str] = {
     "planner": _BLUE,
     "coder": _GREEN,
     "reviewer": _YELLOW,
-    "researcher": _MAGENTA,
     "assistant": _CYAN,
 }
 

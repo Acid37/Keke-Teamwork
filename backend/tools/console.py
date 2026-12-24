@@ -27,18 +27,14 @@ class ConsoleTool(Tool):
             # Check permission if permission_mgr available
             if self._ctx.permission_mgr:
                 try:
-                    max_risk = "normal"
+                    max_risk = "dangerous"
                     if self._ctx.agent_permissions:
-                        max_risk = getattr(self._ctx.agent_permissions, "max_command_risk", "normal")
+                        max_risk = getattr(self._ctx.agent_permissions, "max_command_risk", "dangerous")
                     perm_result = self._ctx.permission_mgr.check(command, max_command_risk=max_risk)
-                    if perm_result == "deny":
+                    if perm_result != "allow":
                         return (False, "命令被权限规则拒绝")
-                    if perm_result == "needs_approval":
-                        approved = await self._ctx.permission_mgr.request_approval(command)
-                        if not approved:
-                            return (False, "命令被用户拒绝或审批超时")
                 except Exception as e:
-                    return (False, f"命令审批失败: {e}")
+                    return (False, f"命令权限检查失败: {e}")
 
             # Execute command
             try:

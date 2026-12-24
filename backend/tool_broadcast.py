@@ -1,4 +1,4 @@
-"""工具调用事件广播器（主链路与委派/handoff 共用）。"""
+"""工具调用事件广播器。"""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ def make_tool_broadcasters(
     agent_id: str,
     agent_role: str,
     broadcast: Broadcast,
-    *,
-    parent_agent_id: str | None = None,
 ) -> tuple[Callable[[str, dict], Awaitable[None]], Callable[[str, bool, str], Awaitable[None]]]:
     """创建 (running, completed) 两个 tool.call 广播闭包。
 
@@ -29,7 +27,7 @@ def make_tool_broadcasters(
         tool_call_ids.setdefault(name, []).append(call_id)
         await ToolCallEvent(
             name=name, args=args, stage="running", source=agent_role,
-            call_id=call_id, agent_id=agent_id, parent_agent_id=parent_agent_id,
+            call_id=call_id, agent_id=agent_id,
         ).emit(broadcast)
 
     async def broadcast_tool_result(name: str, success: bool, result: str):
@@ -38,7 +36,6 @@ def make_tool_broadcasters(
         await ToolCallEvent(
             name=name, args={"result": result}, stage="completed", source=agent_role,
             call_id=call_id, success=success, agent_id=agent_id,
-            parent_agent_id=parent_agent_id,
         ).emit(broadcast)
 
     return broadcast_tool_call, broadcast_tool_result

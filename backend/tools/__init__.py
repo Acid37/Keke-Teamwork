@@ -6,7 +6,6 @@ from backend.tools.console import ConsoleTool
 from backend.tools.grep import GrepTool
 from backend.tools.find import FindTool
 from backend.tools.ls import LsTool
-from backend.tools.delegate import DelegateTool
 
 ALL_TOOLS = [
     ReadTool,
@@ -16,7 +15,6 @@ ALL_TOOLS = [
     GrepTool,
     FindTool,
     LsTool,
-    DelegateTool,
 ]
 
 # 工具名 → 类映射，用于解析 Agent 工具列表

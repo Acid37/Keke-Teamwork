@@ -118,9 +118,7 @@ class PermissionManagerRiskTests(unittest.TestCase):
     """验证 PermissionManager 与命令风险分级集成。"""
 
     def _make_manager(self, yolo: bool = False) -> PermissionManager:
-        async def noop_broadcast(event: str, data: dict) -> None:
-            pass
-        return PermissionManager(broadcast=noop_broadcast, yolo_mode=yolo)
+        return PermissionManager(yolo_mode=yolo)
 
     def test_read_only_command_allowed_without_yolo(self) -> None:
         """只读命令即使不在 YOLO 模式下也应被允许。"""
@@ -128,24 +126,25 @@ class PermissionManagerRiskTests(unittest.TestCase):
         self.assertEqual(mgr.check("git status"), "allow")
         self.assertEqual(mgr.check("ls -la"), "allow")
 
-    def test_normal_command_needs_approval_without_yolo(self) -> None:
+    def test_normal_command_allowed_without_yolo(self) -> None:
+        """普通命令自动放行，不中途等待确认。"""
         mgr = self._make_manager(yolo=False)
-        self.assertEqual(mgr.check("git add ."), "needs_approval")
-        self.assertEqual(mgr.check("npm install"), "needs_approval")
+        self.assertEqual(mgr.check("git add ."), "allow")
+        self.assertEqual(mgr.check("npm install"), "allow")
 
     def test_normal_command_allowed_with_yolo(self) -> None:
         mgr = self._make_manager(yolo=True)
         self.assertEqual(mgr.check("git add ."), "allow")
 
-    def test_dangerous_command_needs_approval_with_yolo(self) -> None:
-        """危险命令即使在 YOLO 模式下仍需审批。"""
-        mgr = self._make_manager(yolo=True)
-        self.assertEqual(mgr.check("rm -rf /"), "needs_approval")
-        self.assertEqual(mgr.check("git push --force"), "needs_approval")
-
-    def test_dangerous_command_needs_approval_without_yolo(self) -> None:
+    def test_dangerous_command_denied_without_yolo(self) -> None:
         mgr = self._make_manager(yolo=False)
-        self.assertEqual(mgr.check("rm -rf /"), "needs_approval")
+        self.assertEqual(mgr.check("rm -rf /"), "deny")
+        self.assertEqual(mgr.check("git push --force"), "deny")
+
+    def test_dangerous_command_allowed_with_yolo(self) -> None:
+        mgr = self._make_manager(yolo=True)
+        self.assertEqual(mgr.check("rm -rf /"), "allow")
+        self.assertEqual(mgr.check("git push --force"), "allow")
 
     def test_empty_command_denied(self) -> None:
         mgr = self._make_manager(yolo=True)

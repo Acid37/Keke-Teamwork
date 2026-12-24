@@ -12,7 +12,7 @@ from backend.orchestrator import AgentOrchestrator
 from backend.prompt_builder import build_system_prompt
 from backend.types import Session
 
-from tests.test_orchestrator_parallel import (
+from tests.conftest import (
     FakeBroadcast,
     FakeStore,
     MainFlowFakeAgent,

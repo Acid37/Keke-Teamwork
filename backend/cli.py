@@ -76,14 +76,6 @@ _INIT_CACHE: tuple | None = None
 # ─── 广播闭包 ───
 
 
-def _stdin_is_tty() -> bool:
-    """判断标准输入是否为交互终端（用于决定是否可弹审批提示）。"""
-    try:
-        return sys.stdin.isatty()
-    except (AttributeError, ValueError):
-        return False
-
-
 class _ConsoleBroadcast:
     """把执行事件渲染到终端，管理 spinner、工具计时线程与流式渲染器。
 
@@ -98,16 +90,11 @@ class _ConsoleBroadcast:
         "agent.text": "_on_agent_text",
         "agent.thinking": "_on_agent_thinking",
         "error": "_on_error",
-        "approval.request": "_on_approval_request",
         "tool.call": "_on_tool_call",
         "files.changed": "_on_files_changed",
     }
 
-    def __init__(
-        self,
-        approval_resolver: Callable[[str, bool], bool] | None = None,
-    ) -> None:
-        self._approval_resolver = approval_resolver
+    def __init__(self) -> None:
         self._agent_active = False
         self._tool_call_count = 0
         self._timer = Timer()
@@ -236,30 +223,6 @@ class _ConsoleBroadcast:
         self._stop_spinner()
         self._block_print(f"\n  {colorize('✗ ERROR', phase_color('error'))} {msg}")
 
-    async def _on_approval_request(self, payload: dict) -> None:
-        request_id = payload.get("request_id", "")
-        command = payload.get("command", "")
-        risk_level = payload.get("risk_level", "normal")
-        resolver = self._approval_resolver
-        approved = False
-        self._stop_spinner()
-        if resolver is None or not _stdin_is_tty():
-            self._block_print(
-                f"  {colorize('✗ 审批拒绝', phase_color('error'))} "
-                f"{dim(f'[{risk_level}]')} {command}"
-                f"  {dim('(非交互环境，自动拒绝)')}")
-        else:
-            self._block_print(
-                f"  {colorize('? 命令审批', phase_color('reviewing'))} "
-                f"{dim(f'[{risk_level}]')} {command}")
-            try:
-                answer = await asyncio.to_thread(input, "  允许执行? [y/N] ")
-                approved = answer.strip().lower() in ("y", "yes")
-            except (EOFError, KeyboardInterrupt):
-                approved = False
-        if resolver and request_id:
-            resolver(request_id, approved)
-
     def _start_tool_timer(self, line: str, width: int) -> None:
         """启动工具行耗时刷新线程（仅彩色 TTY 下）。"""
         started_at = self._tool_started_at
@@ -346,24 +309,17 @@ class _ConsoleBroadcast:
             self._block_print("")
 
 
-def _make_console_broadcast(
-    approval_resolver: Callable[[str, bool], bool] | None = None,
-):
-    """创建终端广播实例；approval_resolver 用于回传命令审批结果。"""
-    return _ConsoleBroadcast(approval_resolver)
+def _make_console_broadcast():
+    """创建终端广播实例。"""
+    return _ConsoleBroadcast()
 
 
-def _make_json_broadcast(
-    approval_resolver: Callable[[str, bool], bool] | None = None,
-):
+def _make_json_broadcast():
     """创建一个把执行事件按 JSON Lines 输出到 stdout 的广播闭包。
 
     供 --json 模式使用：每行一个合法 JSON 对象 ``{"type": ..., "payload": ...}``，
     方便定时任务、脚本或机器人解析。所有日志/提示信息一律走 stderr，
     保证 stdout 是纯净的事件流。
-
-    非交互环境下收到审批请求会立即拒绝（而不是干等 120 秒超时），
-    并补发一条 ``approval.resolved`` 事件便于外部消费方追踪。
     """
 
     async def broadcast(event_type: str, payload: dict) -> None:
@@ -377,15 +333,6 @@ def _make_json_broadcast(
             json.dumps({"type": event_type, "payload": payload}, ensure_ascii=False),
             flush=True,
         )
-        if event_type == "approval.request" and approval_resolver is not None:
-            request_id = payload.get("request_id", "")
-            if not _stdin_is_tty():
-                approval_resolver(request_id, False)
-                await broadcast("approval.resolved", {
-                    "request_id": request_id,
-                    "approved": False,
-                    "reason": "non_interactive",
-                })
 
     return broadcast
 
@@ -540,12 +487,7 @@ async def _run_single_agent_message(
     broadcast_factory=_make_console_broadcast,
     quiet: bool = False,
 ) -> Session:
-    """用 main agent 直接处理一条消息（常规任务默认路径）。
-
-    main agent 遇到复杂任务时通过 delegate_agent 在内部委派给
-    researcher（只读调研）/ coder（实现）等专业 agent，而不是强制
-    走 规划→编码→审查 流水线。
-    """
+    """用 main agent 直接处理一条消息（单 Agent 默认路径）。"""
     first_time = session is None
     if first_time:
         print(
@@ -555,13 +497,6 @@ async def _run_single_agent_message(
         )
     orchestrator, session_store, permission_managers = _init_components(
         config, quiet=quiet)
-
-    def _resolve_approval(request_id: str, approved: bool) -> bool:
-        """把终端审批结果交回当前会话的 PermissionManager。"""
-        for mgr in permission_managers.values():
-            if mgr.resolve(request_id, approved):
-                return True
-        return False
 
     if session is None:
         session = Session(
@@ -574,7 +509,7 @@ async def _run_single_agent_message(
             title="",
         )
 
-    broadcast = broadcast_factory(approval_resolver=_resolve_approval)
+    broadcast = broadcast_factory()
     try:
         await orchestrator.run_user_message(
             session=session, text=task_text, agent_id="main", broadcast=broadcast)
@@ -720,7 +655,7 @@ def main() -> None:
     parser.add_argument(
         "--yolo",
         action="store_true",
-        help="YOLO 模式——跳过命令审批",
+        help="YOLO 模式——放行高危命令（默认拒绝，普通命令始终自动放行）",
     )
     parser.add_argument(
         "--list-sessions",

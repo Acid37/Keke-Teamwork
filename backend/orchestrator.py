@@ -1,6 +1,6 @@
 """Agent 编排层。
 
-协调单 Agent 主链路的消息分发、项目上下文、并行研究、委派/handoff 与标题生成。
+协调单 Agent 主链路的消息分发、项目上下文、工具上下文与标题生成。
 """
 
 from __future__ import annotations
@@ -14,17 +14,15 @@ from backend.agent import Agent
 from backend.agent_store import AgentStore
 from backend.config import AppConfig
 from backend.context_builder import build_project_context
-from backend.delegate_runner import DelegateRunner
 from backend.model_resolver import ModelResolver
 from backend.prompt_builder import build_system_prompt
 from backend.repo_map import build_repo_map
-from backend.research_runner import ResearchRunner
 from backend.safety.file_staging import FileStagingArea
 from backend.safety.permission import PermissionManager
 from backend.session import SessionStore
 from backend.title_service import TitleService
 from backend.tool_broadcast import make_tool_broadcasters
-from backend.tools import ALL_TOOLS, has_write_tool, resolve_tools
+from backend.tools import ALL_TOOLS, resolve_tools
 from backend.types import AgentDefinition, Phase, Session, ToolContext
 
 logger = logging.getLogger(__name__)
@@ -33,10 +31,10 @@ Broadcast = Callable[[str, dict], Awaitable[None]]
 
 
 class AgentOrchestrator:
-    """协调会话中的 Agent 执行。
+    """协调单 Agent 会话执行。
 
-    职责仅限于消息分发与组件接线——并行研究、委派/handoff、
-    标题生成、模型解析和提示词构建分别委托到独立模块。
+    职责仅限于消息分发与组件接线——标题生成、模型解析和提示词构建
+    分别委托到独立模块。
     """
 
     def __init__(self, *, config: AppConfig, llm, agent_store: AgentStore,
@@ -47,8 +45,6 @@ class AgentOrchestrator:
         self._agent_store = agent_store
         self._permission_managers = permission_managers
         self._model_resolver = ModelResolver(config, llm, llm_factory=llm_factory)
-        self._delegate_runner = DelegateRunner(config, agent_store, self._model_resolver)
-        self._research_runner = ResearchRunner(config, agent_store, self._delegate_runner)
         self._title_service = TitleService(config, session_store, llm)
         # 持有后台标题任务引用，避免单次 CLI 进程退出前被 GC 或来不及落盘
         self._title_tasks: set[asyncio.Task] = set()
@@ -101,12 +97,9 @@ class AgentOrchestrator:
         await broadcast("agent.started", {
             "agent_id": aid, "agent_name": aname, "role": arole, "color": acolor})
 
-        # 并行研究
-        research_summary = await self._run_parallel_research(session, text, agent_def, broadcast)
-
         # 构建工具上下文
         staging = FileStagingArea(session.work_dir)
-        permission_mgr = PermissionManager(broadcast=broadcast, yolo_mode=session.yolo_mode)
+        permission_mgr = PermissionManager(yolo_mode=session.yolo_mode)
         self._permission_managers[session.id] = permission_mgr
         tool_context = self._build_tool_context(session, aid, staging, permission_mgr, broadcast, agent_def)
         broadcast_tool_call, broadcast_tool_result = make_tool_broadcasters(aid, arole, broadcast)
@@ -114,15 +107,10 @@ class AgentOrchestrator:
         # 构建 Agent
         agent = self._create_agent(llm, agent_def, effective_model, session)
 
-        # 构建消息并运行
-        agent_user_message = ResearchRunner.build_agent_user_message(
-            user_text=text, research_summary=research_summary)
-        agent_existing_messages = [*session.messages[:-1], {"role": "user", "content": agent_user_message}]
-
         try:
             result = await agent.run(
-                user_message=agent_user_message, tool_context=tool_context,
-                existing_messages=agent_existing_messages,
+                user_message=text, tool_context=tool_context,
+                existing_messages=list(session.messages[:-1]),
                 max_tool_rounds=agent_def.max_tool_rounds, context_limit=context_limit,
                 on_text=lambda t: broadcast("agent.text", {
                     "text": t, "source": arole, "is_final": False,
@@ -134,8 +122,7 @@ class AgentOrchestrator:
             if result.error:
                 raise RuntimeError(result.error)
             await self._finalize_success(
-                session, result, text, agent_user_message,
-                research_summary, staging, broadcast, aid, aname, arole)
+                session, result, staging, broadcast, aid, aname, arole)
         except asyncio.CancelledError:
             staging.rollback()
             session.phase = Phase.READY
@@ -153,43 +140,14 @@ class AgentOrchestrator:
 
     # ─── 私有方法 ───
 
-    async def _run_parallel_research(self, session, text, agent_def, broadcast) -> str:
-        """执行并行研究，返回摘要字符串（失败时返回空串）。"""
-        if not self._research_runner.should_run_research(session, agent_def):
-            return ""
-        try:
-            merged = await self._research_runner.run_research(
-                session=session, task=text, context="用户消息进入主 Agent 前的只读研究。",
-                agent_id=agent_def.agent_id, broadcast=broadcast)
-            return self._research_runner.format_summary_for_agent(task=text, merged=merged)
-        except Exception as exc:
-            logger.exception("Parallel research preflight failed")
-            await broadcast("research.failed", {
-                "agent_id": "parallel-research", "agent_name": "Parallel Research",
-                "role": "researcher", "parent_agent_id": agent_def.agent_id,
-                "task": text, "text": "", "timed_out": False, "error": str(exc)})
-            return ""
-
     def _build_tool_context(self, session, aid, staging, permission_mgr, broadcast, agent_def=None) -> ToolContext:
-        """构建工具执行上下文，包含子 Agent 委派闭包。"""
-        async def run_child_agent(agent_id: str, task: str, context: str = "") -> str:
-            child_def = self._agent_store.get_agent(agent_id)
-            if child_def and has_write_tool(child_def.tools):
-                return await self._delegate_runner.run_handoff(
-                    session=session, broadcast=broadcast, parent_agent_id=aid,
-                    agent_id=agent_id, task=task, context=context,
-                    staging=staging, permission_mgr=permission_mgr)
-            return await self._delegate_runner.run_delegated(
-                session=session, broadcast=broadcast, parent_agent_id=aid,
-                agent_id=agent_id, task=task, context=context)
-
-        agent_perms = agent_def.permissions if agent_def else None
+        """构建工具执行上下文。"""
         return ToolContext(
             session=session, work_dir=session.work_dir, staging=staging,
-            permission_mgr=permission_mgr, delegate_runner=run_child_agent,
-            agent_permissions=agent_perms,
+            permission_mgr=permission_mgr,
+            agent_permissions=agent_def.permissions if agent_def else None,
             broadcast=broadcast, interrupt_check=lambda: session.interrupt_requested,
-            available_agents=self._agent_store.list_agents())
+        )
 
     def _create_agent(self, llm, agent_def, effective_model, session) -> Agent:
         """构建 Agent 实例，设置工具和系统提示词。"""
@@ -200,16 +158,9 @@ class AgentOrchestrator:
         agent.system_prompt = agent_def.system_prompt if agent_def.system_prompt else build_system_prompt(session, agent_def)
         return agent
 
-    async def _finalize_success(self, session, result, text, agent_user_message,
-                                research_summary, staging, broadcast, aid, aname, arole) -> None:
-        """处理 Agent 执行成功后的收尾：消息还原、提交、广播。"""
+    async def _finalize_success(self, session, result, staging, broadcast, aid, aname, arole) -> None:
+        """处理 Agent 执行成功后的收尾：消息落盘、提交、广播。"""
         session.messages = result.messages
-        # 还原研究摘要注入的用户消息为原始文本
-        if research_summary and session.messages:
-            for msg in reversed(session.messages):
-                if msg.get("role") == "user" and msg.get("content") == agent_user_message:
-                    msg["content"] = text
-                    break
         session.usage_total += result.usage
         session.phase = Phase.READY
 

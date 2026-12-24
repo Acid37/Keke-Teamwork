@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import builtins
 import json
 
 import pytest
 
-import backend.cli as cli
 from backend.cli import (
     _list_sessions_json,
     _make_console_broadcast,
@@ -16,7 +14,6 @@ from backend.cli import (
 )
 from backend.cli_display import set_color_enabled
 from backend.config import AppConfig
-from backend.safety.permission import PermissionManager
 from backend.session import SessionStore
 from backend.types import Phase, Session
 
@@ -163,100 +160,3 @@ class TestJsonBroadcast:
         assert len(data) == 1
         assert data[0]["session_id"] == "s-1"
         assert data[0]["title"] == "测试会话"
-
-
-class TestApprovalFlow:
-    """approval.request 与 PermissionManager.resolve 的闭环。"""
-
-    @staticmethod
-    def _request():
-        return {
-            "request_id": "req-1",
-            "command": "rm -rf /tmp/demo",
-            "risk_level": "dangerous",
-            "timeout_seconds": 2,
-        }
-
-    def test_tty_approve(self, monkeypatch, capsys):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        monkeypatch.setattr(builtins, "input", lambda *_: "y")
-        resolved = []
-        b = _make_console_broadcast(
-            approval_resolver=lambda rid, ok: resolved.append((rid, ok)) or True)
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=3))
-        assert resolved == [("req-1", True)]
-        out = capsys.readouterr().out
-        assert "rm -rf /tmp/demo" in out
-        assert "dangerous" in out
-
-    def test_tty_reject(self, monkeypatch):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        monkeypatch.setattr(builtins, "input", lambda *_: "n")
-        resolved = []
-        b = _make_console_broadcast(
-            approval_resolver=lambda rid, ok: resolved.append((rid, ok)) or True)
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=3))
-        assert resolved == [("req-1", False)]
-
-    def test_tty_eof_rejects(self, monkeypatch):
-        def _eof(*_):
-            raise EOFError
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        monkeypatch.setattr(builtins, "input", _eof)
-        resolved = []
-        b = _make_console_broadcast(
-            approval_resolver=lambda rid, ok: resolved.append((rid, ok)) or True)
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=3))
-        assert resolved == [("req-1", False)]
-
-    def test_non_tty_rejects_immediately(self, monkeypatch, capsys):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
-
-        def _should_not_be_called(*_):
-            raise AssertionError("non-TTY 不应读取 stdin")
-        monkeypatch.setattr(builtins, "input", _should_not_be_called)
-        resolved = []
-        b = _make_console_broadcast(
-            approval_resolver=lambda rid, ok: resolved.append((rid, ok)) or True)
-        # 超时设为 0.5s，确保没有干等 120s
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=0.5))
-        assert resolved == [("req-1", False)]
-        assert "非交互环境" in capsys.readouterr().out
-
-    def test_no_resolver_does_not_raise(self, monkeypatch):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
-        b = _make_console_broadcast()
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=0.5))
-
-    def test_json_mode_non_tty_resolves_and_emits_event(self, monkeypatch, capsys):
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
-        resolved = []
-        b = _make_json_broadcast(
-            approval_resolver=lambda rid, ok: resolved.append((rid, ok)) or True)
-        asyncio.run(asyncio.wait_for(
-            b("approval.request", self._request()), timeout=0.5))
-        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        assert [e["type"] for e in events] == ["approval.request", "approval.resolved"]
-        assert events[1]["payload"]["reason"] == "non_interactive"
-        assert resolved == [("req-1", False)]
-
-    def test_permission_manager_end_to_end(self, monkeypatch):
-        """真实 PermissionManager + 真实广播闭包，验证审批闭环。"""
-        monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
-        monkeypatch.setattr(builtins, "input", lambda *_: "y")
-        pm_holder = {}
-
-        def _resolver(request_id: str, approved: bool) -> bool:
-            return pm_holder["pm"].resolve(request_id, approved)
-
-        b = _make_console_broadcast(approval_resolver=_resolver)
-        pm = PermissionManager(broadcast=b, timeout_seconds=2)
-        pm_holder["pm"] = pm
-        result = asyncio.run(asyncio.wait_for(
-            pm.request_approval("rm -rf /tmp/demo"), timeout=3))
-        assert result is True

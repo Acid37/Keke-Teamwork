@@ -162,13 +162,10 @@ class AgentPermissions:
     每个 Agent 可在 agents.json 中声明自己的权限边界：
     - allowed_paths / denied_paths：文件类工具的路径约束
     - max_command_risk：shell 命令的风险预算
-    - allow_delegation / allow_handoff：委派相关的控制
     """
     allowed_paths: list[str] | None = None   # glob 模式，如 ["src/**", "tests/**"]；None = work_dir 内全部允许
     denied_paths: list[str] | None = None    # glob 模式，如 ["**/*.secret.*"]；None = 无额外拒绝
     max_command_risk: str = "dangerous"       # "read_only" | "normal" | "dangerous"；默认无风险限制（向后兼容）
-    allow_delegation: bool = True            # 是否可委派给其他 Agent
-    allow_handoff: bool = True               # 是否可被其他 Agent handoff
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -183,8 +180,6 @@ class AgentPermissions:
             allowed_paths=data.get("allowed_paths"),
             denied_paths=data.get("denied_paths"),
             max_command_risk=data.get("max_command_risk", "dangerous"),
-            allow_delegation=data.get("allow_delegation", True),
-            allow_handoff=data.get("allow_handoff", True),
         )
 
 
@@ -202,11 +197,9 @@ class ToolContext:
     staging: Any = None  # FileStagingArea | None（避免循环导入）
     checkpoint_mgr: Any = None  # CheckpointManager | None
     permission_mgr: Any = None  # PermissionManager | None
-    delegate_runner: Any = None  # delegate_agent 工具的回调（避免循环导入）
     agent_permissions: Any = None  # AgentPermissions | None
     broadcast: Callable[..., Awaitable[None]] | None = None
     interrupt_check: Callable[[], bool] | None = None
-    available_agents: Any = None  # 已配置的 AgentDefinition 列表（用于委派工具动态提示）
 
 
 # ─── Agent 定义 ───
@@ -224,7 +217,6 @@ class AgentDefinition:
     tools: list[str] = field(default_factory=lambda: [
         "read_file", "write_file", "edit_file",
         "run_console", "grep_search", "find_files", "list_directory",
-        "delegate_agent",
     ])
     max_tool_rounds: int = 50
     max_context: int | None = None    # 覆盖模型上下文窗口（token 数）
@@ -258,22 +250,3 @@ class AgentResult:
     usage: TokenUsage
     messages: list[dict]
     error: str | None = None  # LLM 调用失败时设置，非 None 表示执行失败
-
-
-@dataclass
-class ParallelResearchResult:
-    """单个 researcher 的研究结果和调度元数据。"""
-
-    text: str
-    metadata: dict
-    error: str | None = None
-
-
-@dataclass
-class MergedResearchResult:
-    """多 researcher 结果的确定性合并产物。"""
-
-    text: str
-    successful_sources: list[str]
-    timed_out_sources: list[str]
-    errored_sources: list[str]

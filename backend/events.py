@@ -63,9 +63,6 @@ class AgentStartedEvent(WSEvent):
     agent_name: str = ""
     role: str = ""
     color: str = ""
-    parent_agent_id: str | None = None
-    delegated: bool | None = None
-    handoff: bool | None = None
 
 
 @dataclass
@@ -79,7 +76,6 @@ class AgentTextEvent(WSEvent):
     agent_name: str | None = None
     role: str | None = None
     color: str | None = None
-    parent_agent_id: str | None = None
 
 
 @dataclass
@@ -90,7 +86,6 @@ class AgentThinkingEvent(WSEvent):
     source: str = ""
     agent_id: str | None = None
     agent_name: str | None = None
-    parent_agent_id: str | None = None
 
 
 @dataclass
@@ -102,9 +97,6 @@ class AgentCompletedEvent(WSEvent):
     role: str = ""
     summary: str = ""
     usage: dict | None = None
-    parent_agent_id: str | None = None
-    delegated: bool | None = None
-    handoff: bool | None = None
 
 
 # ─── 工具调用 ───
@@ -120,98 +112,4 @@ class ToolCallEvent(WSEvent):
     source: str = ""
     call_id: str = ""
     agent_id: str | None = None
-    parent_agent_id: str | None = None
     success: bool | None = None  # stage=completed 时携带
-
-
-# ─── 并行研究 ───
-
-
-@dataclass
-class ResearchStartedEvent(WSEvent):
-    _event_type: str = field(default="research.started", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-
-
-@dataclass
-class ResearchResultEvent(WSEvent):
-    _event_type: str = field(default="research.result", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-    text: str = ""
-    timed_out: bool = False
-    error: str | None = None
-
-
-@dataclass
-class ResearchFailedEvent(WSEvent):
-    _event_type: str = field(default="research.failed", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-    text: str = ""
-    timed_out: bool = False
-    error: str | None = None
-
-
-@dataclass
-class ResearchCompletedEvent(WSEvent):
-    _event_type: str = field(default="research.completed", repr=False, compare=False)
-
-    parent_agent_id: str = ""
-    task: str = ""
-    merged_text: str = ""
-    successful_sources: list[str] = field(default_factory=list)
-    timed_out_sources: list[str] = field(default_factory=list)
-    errored_sources: list[str] = field(default_factory=list)
-    result_count: int = 0
-
-
-# ─── Handoff ───
-
-
-@dataclass
-class HandoffStartedEvent(WSEvent):
-    _event_type: str = field(default="handoff.started", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-
-
-@dataclass
-class HandoffCompletedEvent(WSEvent):
-    _event_type: str = field(default="handoff.completed", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-    text: str = ""
-
-
-@dataclass
-class HandoffFailedEvent(WSEvent):
-    _event_type: str = field(default="handoff.failed", repr=False, compare=False)
-
-    agent_id: str = ""
-    agent_name: str = ""
-    role: str = ""
-    parent_agent_id: str = ""
-    task: str = ""
-    error: str = ""
