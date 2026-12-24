@@ -120,6 +120,21 @@ class CommandRiskTests(unittest.TestCase):
         ):
             self.assertEqual(classify_command(cmd), CommandRisk.normal, cmd)
 
+    def test_shell_metachars_downgrade_read_only(self) -> None:
+        """只读白名单只看首命令；串联/重定向/命令替换必须降级，防止绕过只读预算。"""
+        for cmd in (
+            "ss -lntp && touch /tmp/x",
+            "echo hi > /tmp/x",
+            "cat /etc/hosts | tee /tmp/x",
+            "ls -la $(touch /tmp/x)",
+            "ls -la `touch /tmp/x`",
+            "cat /etc/hosts; touch /tmp/x",
+            "ss -lntp & touch /tmp/x",
+        ):
+            self.assertEqual(classify_command(cmd), CommandRisk.normal, cmd)
+        # 高危串联仍按 dangerous 判，优先级更高
+        self.assertEqual(classify_command("ls && rm -rf /tmp/x"), CommandRisk.dangerous)
+
     def test_openssl_write_subcommands_are_not_read_only(self) -> None:
         """openssl 非 x509 -noout 读取一律不算只读。"""
         for cmd in (

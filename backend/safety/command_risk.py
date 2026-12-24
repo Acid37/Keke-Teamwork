@@ -36,10 +36,9 @@ _READ_ONLY_COMMANDS: frozenset[str] = frozenset({
     "openssl",  # 仅 x509 -noout 读取证书，具体参数在下方检查
 })
 
-# 这几条命令可能带输出写盘/数据提交参数，需逐参数核验；
-# 也不允许与 shell 控制符串联（避免只判首命令而漏掉后半段副作用）。
+# 这几条命令可能带输出写盘/数据提交参数，需逐参数核验
 _PARAM_CHECKED_COMMANDS: frozenset[str] = frozenset({"curl", "openssl"})
-_SHELL_METACHARS = (";", "&&", "||", "|", ">", "<", "$(", "`")
+_SHELL_METACHARS = (";", "&&", "||", "|", ">", "<", "$(", "`", "\n", "&")
 
 # curl 禁止的短选项（输出写盘、提交数据、指定方法、配置文件、cookie 写盘等）
 _CURL_UNSAFE_SHORT: frozenset[str] = frozenset("oOdFTXcK:")
@@ -183,6 +182,11 @@ def classify_command(command: str) -> CommandRisk:
         if pattern.search(command):
             return CommandRisk.dangerous
 
+    # 只读判定只看首命令；只要整串含 shell 控制符（串联、管道、重定向、
+    # 命令替换、后台），后半段就可能产生写副作用，统一降级为 normal。
+    if any(tok in command for tok in _SHELL_METACHARS):
+        return CommandRisk.normal
+
     base, args = _get_base_command(command)
     if not base:
         return CommandRisk.normal
@@ -215,10 +219,8 @@ def classify_command(command: str) -> CommandRisk:
                 return CommandRisk.read_only
             return CommandRisk.normal
 
-        # 参数受限的只读观测命令：先排除 shell 串联与写盘/提交参数
+        # 参数受限的只读观测命令：逐参数核验写盘/提交副作用
         if base_lower in _PARAM_CHECKED_COMMANDS:
-            if any(tok in command for tok in _SHELL_METACHARS):
-                return CommandRisk.normal
             if base_lower == "curl" and not _curl_is_read_only(args):
                 return CommandRisk.normal
             if base_lower == "openssl" and not _openssl_is_read_only(args):

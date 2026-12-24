@@ -114,7 +114,8 @@ class AgentDispatchTests(unittest.TestCase):
         pm = PermissionManager()
         budget = "read_only"
         for cmd in ("curl -s -o /tmp/pwn https://example.com", "touch /tmp/pwn",
-                    "curl -X POST https://example.com", "openssl req -new -out a.csr"):
+                    "curl -X POST https://example.com", "openssl req -new -out a.csr",
+                    "ss -lntp && touch /tmp/pwn", "echo hi > /tmp/pwn"):
             self.assertEqual(pm.check(cmd, max_command_risk=budget), "deny", cmd)
         for cmd in ("ss -lntp", "curl -sI https://keke.cuteacid.com/",
                     'curl -s -o /dev/null -w "%{http_code}" https://keke.cuteacid.com/',
