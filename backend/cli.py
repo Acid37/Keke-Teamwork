@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+from importlib.metadata import PackageNotFoundError, version as package_version
 import shutil
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import ClassVar
 
 from backend.agent_store import AgentStore
 from backend.cli_display import (
@@ -44,9 +48,7 @@ from backend.cli_display import (
     format_token_usage,
     format_verdict,
     panel,
-    phase_banner,
     phase_color,
-    phase_icon,
     progress_bar,
     render_markdown,
     role_color,
@@ -74,235 +76,310 @@ _INIT_CACHE: tuple | None = None
 # ─── 广播闭包 ───
 
 
-def _make_console_broadcast():
-    """创建一个将工作流事件打印到终端的彩色广播闭包。"""
+def _stdin_is_tty() -> bool:
+    """判断标准输入是否为交互终端（用于决定是否可弹审批提示）。"""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
 
-    # 追踪当前阶段，用于检测阶段切换
-    state = {
-        "current_phase": "",
-        "agent_active": False,
-        "tool_call_count": 0,
-        "total_tool_calls": 0,
-        "timer": Timer(),
-        "total_timer": Timer(),
-        "spinner": None,
-        "renderer": StreamingMarkdownRenderer(),
-        "text_rendered": False,
-        "last_line_is_tool": False,
-        "tool_started_at": 0.0,
-        "tool_timer": None,
-        "at_line_start": True,
-        "agent_name": "",
-        "agent_role": "",
+
+class _ConsoleBroadcast:
+    """把执行事件渲染到终端，管理 spinner、工具计时线程与流式渲染器。
+
+    单 Agent 直答链路下不再有 v0.4 的阶段横幅；``agent.status``
+    仅作为兼容事件保留，不产生额外输出。
+    """
+
+    _HANDLERS: ClassVar[dict[str, str]] = {
+        "agent.status": "_on_agent_status",
+        "agent.started": "_on_agent_started",
+        "agent.completed": "_on_agent_completed",
+        "agent.text": "_on_agent_text",
+        "agent.thinking": "_on_agent_thinking",
+        "error": "_on_error",
+        "approval.request": "_on_approval_request",
+        "tool.call": "_on_tool_call",
+        "files.changed": "_on_files_changed",
     }
-    state["total_timer"].start()
 
-    def _stop_tool_timer() -> None:
-        """Stop the tool-line elapsed-time refresh thread."""
-        timer = state.get("tool_timer")
+    def __init__(
+        self,
+        approval_resolver: Callable[[str, bool], bool] | None = None,
+    ) -> None:
+        self._approval_resolver = approval_resolver
+        self._agent_active = False
+        self._tool_call_count = 0
+        self._timer = Timer()
+        self._spinner: Spinner | None = None
+        self._renderer = StreamingMarkdownRenderer()
+        self._text_rendered = False
+        self._last_line_is_tool = False
+        self._tool_started_at = 0.0
+        self._tool_timer: dict | None = None
+        self._at_line_start = True
+
+    async def __call__(self, event_type: str, payload: dict) -> None:
+        handler = self._HANDLERS.get(event_type)
+        if handler:
+            await getattr(self, handler)(payload)
+
+    # ─── 输出原语 ───
+
+    def _stop_tool_timer(self) -> None:
+        """停止工具行耗时刷新线程并等待其退出。"""
+        timer = self._tool_timer
         if timer is None:
             return
         timer["stop"]()
         thread = timer.get("thread")
         if thread:
             thread.join(timeout=0.2)
-        state["tool_timer"] = None
+        self._tool_timer = None
 
-    def _stop_spinner() -> None:
-        _stop_tool_timer()
-        if state["spinner"]:
-            state["spinner"].stop()
-            state["spinner"] = None
+    def _stop_spinner(self) -> None:
+        self._stop_tool_timer()
+        if self._spinner:
+            self._spinner.stop()
+            self._spinner = None
 
-    def _stream_print(text: str) -> None:
+    def _stream_print(self, text: str) -> None:
         """流式输出（不换行），并重置工具行覆盖标记。"""
         if not text:
             return
-        state["last_line_is_tool"] = False
+        self._last_line_is_tool = False
         sys.stdout.write(text)
         sys.stdout.flush()
-        state["at_line_start"] = text.endswith("\n")
+        self._at_line_start = text.endswith("\n")
 
-    def _block_print(text: str = "") -> None:
-        state["last_line_is_tool"] = False
+    def _block_print(self, text: str = "") -> None:
+        self._last_line_is_tool = False
         print(text, flush=True)
-        state["at_line_start"] = True
+        self._at_line_start = True
 
-    def _finish_tool_line(text: str) -> None:
+    def _finish_tool_line(self, text: str) -> None:
         """输出工具调用完成行；若工具行仍是最后一行则原位覆盖。"""
-        _stop_tool_timer()
-        if state["last_line_is_tool"] and should_use_color():
+        self._stop_tool_timer()
+        if self._last_line_is_tool and should_use_color():
             sys.stdout.write("\r\033[2K")
-        state["last_line_is_tool"] = False
+        self._last_line_is_tool = False
         print(text, flush=True)
-        state["at_line_start"] = True
+        self._at_line_start = True
+
+    # ─── 事件处理 ───
+
+    async def _on_agent_status(self, payload: dict) -> None:
+        """兼容事件：单 Agent 链路无需阶段横幅。"""
+
+    async def _on_agent_started(self, payload: dict) -> None:
+        name = payload.get("agent_name", "")
+        role = payload.get("role", "")
+        self._agent_active = True
+        self._tool_call_count = 0
+        self._renderer = StreamingMarkdownRenderer()
+        self._text_rendered = False
+        self._timer = Timer()
+        self._timer.start()
+        self._block_print("")
+        self._block_print(format_agent_header(role, name))
+        self._spinner = Spinner(f"{name} 思考中...")
+        self._spinner.start()
+
+    async def _on_agent_completed(self, payload: dict) -> None:
+        name = payload.get("agent_name", "")
+        role = payload.get("role", "")
+        summary = payload.get("summary", "")
+        usage = payload.get("usage", {})
+        in_tok = usage.get("input_tokens", 0)
+        out_tok = usage.get("output_tokens", 0)
+        self._stop_spinner()
+        self._stream_print(self._renderer.flush())
+        self._agent_active = False
+        self._timer.stop()
+
+        elapsed = self._timer.elapsed_str()
+        tokens = format_token_usage(in_tok, out_tok)
+        tool_count = self._tool_call_count
+        parts = [
+            colorize("✓", role_color(role)),
+            bold(name),
+            dim(elapsed),
+            dim(tokens),
+        ]
+        tool_info = dim(f"🔧 {tool_count} 次") if tool_count > 0 else ""
+        if tool_info:
+            parts.append(tool_info)
+        self._block_print("  " + " · ".join(parts))
+        if summary and not self._text_rendered:
+            self._block_print(dim("  摘要:"))
+            self._block_print(render_markdown(summary).rstrip("\n"))
+
+    async def _on_agent_text(self, payload: dict) -> None:
+        text = payload.get("text", "")
+        is_final = payload.get("is_final", False)
+        self._stop_spinner()
+        if text:
+            self._text_rendered = True
+            if is_final:
+                self._stream_print(self._renderer.feed(text) + self._renderer.flush())
+            else:
+                self._stream_print(self._renderer.feed(text))
+
+    async def _on_agent_thinking(self, payload: dict) -> None:
+        text = payload.get("text", "")
+        if text:
+            self._stop_spinner()
+            self._stream_print(dim(text))
+
+    async def _on_error(self, payload: dict) -> None:
+        msg = payload.get("message", "")
+        self._stop_spinner()
+        self._block_print(f"\n  {colorize('✗ ERROR', phase_color('error'))} {msg}")
+
+    async def _on_approval_request(self, payload: dict) -> None:
+        request_id = payload.get("request_id", "")
+        command = payload.get("command", "")
+        risk_level = payload.get("risk_level", "normal")
+        resolver = self._approval_resolver
+        approved = False
+        self._stop_spinner()
+        if resolver is None or not _stdin_is_tty():
+            self._block_print(
+                f"  {colorize('✗ 审批拒绝', phase_color('error'))} "
+                f"{dim(f'[{risk_level}]')} {command}"
+                f"  {dim('(非交互环境，自动拒绝)')}")
+        else:
+            self._block_print(
+                f"  {colorize('? 命令审批', phase_color('reviewing'))} "
+                f"{dim(f'[{risk_level}]')} {command}")
+            try:
+                answer = await asyncio.to_thread(input, "  允许执行? [y/N] ")
+                approved = answer.strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                approved = False
+        if resolver and request_id:
+            resolver(request_id, approved)
+
+    def _start_tool_timer(self, line: str, width: int) -> None:
+        """启动工具行耗时刷新线程（仅彩色 TTY 下）。"""
+        started_at = self._tool_started_at
+        stop = {"stop": False}
+
+        def _tick() -> None:
+            try:
+                while not stop["stop"]:
+                    elapsed = format_elapsed(time.time() - started_at)
+                    tick_line = truncate_ansi(
+                        line + dim(f" {elapsed}"), max(20, width - 1))
+                    sys.stdout.write("\r\033[2K" + tick_line)
+                    sys.stdout.flush()
+                    time.sleep(0.1)
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_tick, daemon=True)
+        thread.start()
+        self._tool_timer = {
+            "stop": lambda: stop.__setitem__("stop", True),
+            "thread": thread,
+        }
+
+    async def _on_tool_call(self, payload: dict) -> None:
+        name = payload.get("name", "")
+        stage = payload.get("stage", "")
+        if stage == "running":
+            self._stop_spinner()
+            self._tool_call_count += 1
+            args = payload.get("args", {})
+            if isinstance(args, dict):
+                args = {k: v for k, v in args.items() if k != "result"}
+            args_dict = args if isinstance(args, dict) else None
+            num = self._tool_call_count
+            width = shutil.get_terminal_size((80, 24)).columns
+            line = truncate_ansi(
+                format_tool_call_start(name, args_dict, num),
+                max(20, width - 12))
+            if should_use_color():
+                # 不换行打印，便于执行期间在同一行原地刷新耗时
+                if not self._at_line_start:
+                    sys.stdout.write("\n")
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                self._at_line_start = False
+            else:
+                print(line, flush=True)
+            self._last_line_is_tool = True
+            self._tool_started_at = time.time()
+            if should_use_color():
+                self._start_tool_timer(line, width)
+        elif stage == "completed":
+            success = payload.get("success", False)
+            elapsed = ""
+            if self._tool_started_at:
+                elapsed = format_elapsed(time.time() - self._tool_started_at)
+                self._tool_started_at = 0.0
+            args = payload.get("args", {})
+            result = args.get("result", "") if isinstance(args, dict) else ""
+            summary = summarize_tool_result(result) if isinstance(result, str) else ""
+            width = shutil.get_terminal_size((80, 24)).columns
+            result_line = truncate_ansi(
+                format_tool_call_result(
+                    name, bool(success), elapsed=elapsed, summary=summary),
+                max(20, width - 1))
+            self._finish_tool_line(result_line)
+
+    async def _on_files_changed(self, payload: dict) -> None:
+        self._stop_spinner()
+        files = payload.get("files", [])
+        combined_diff = payload.get("combined_diff", "")
+        if files:
+            self._block_print("")
+            self._block_print(
+                f"  {bold('文件变更')} {dim(f'· {len(files)} 个文件')}")
+            for f in files:
+                path = f.get("path", "")
+                action = f.get("action", "modify")
+                self._block_print(format_file_change(str(path), action))
+            self._block_print("")
+        if combined_diff:
+            self._block_print(format_diff(combined_diff))
+            self._block_print("")
+
+
+def _make_console_broadcast(
+    approval_resolver: Callable[[str, bool], bool] | None = None,
+):
+    """创建终端广播实例；approval_resolver 用于回传命令审批结果。"""
+    return _ConsoleBroadcast(approval_resolver)
+
+
+def _make_json_broadcast(
+    approval_resolver: Callable[[str, bool], bool] | None = None,
+):
+    """创建一个把执行事件按 JSON Lines 输出到 stdout 的广播闭包。
+
+    供 --json 模式使用：每行一个合法 JSON 对象 ``{"type": ..., "payload": ...}``，
+    方便定时任务、脚本或机器人解析。所有日志/提示信息一律走 stderr，
+    保证 stdout 是纯净的事件流。
+
+    非交互环境下收到审批请求会立即拒绝（而不是干等 120 秒超时），
+    并补发一条 ``approval.resolved`` 事件便于外部消费方追踪。
+    """
 
     async def broadcast(event_type: str, payload: dict) -> None:
-        if event_type == "agent.status":
-            phase = payload.get("phase", "")
-            detail = payload.get("detail", "")
-
-            # 只在阶段切换时输出，避免重复状态行刷屏
-            if phase and phase != state["current_phase"]:
-                _stop_spinner()
-                if state["current_phase"] and state["agent_active"]:
-                    state["timer"].stop()
-                    _block_print(f"  {dim(f'⏱ 阶段耗时 {state['timer'].elapsed_str()}')}")
-                state["current_phase"] = phase
-                state["timer"] = Timer()
-                state["timer"].start()
-                _block_print(phase_banner(phase, detail or ""))
-
-        elif event_type == "agent.started":
-            name = payload.get("agent_name", "")
-            role = payload.get("role", "")
-            state["agent_active"] = True
-            state["tool_call_count"] = 0
-            state["renderer"] = StreamingMarkdownRenderer()
-            state["text_rendered"] = False
-            state["agent_name"] = name
-            state["agent_role"] = role
-            _block_print("")
-            _block_print(format_agent_header(role, name))
-            state["spinner"] = Spinner(f"{name} 思考中...")
-            state["spinner"].start()
-
-        elif event_type == "agent.completed":
-            name = payload.get("agent_name", "")
-            role = payload.get("role", "")
-            summary = payload.get("summary", "")
-            usage = payload.get("usage", {})
-            in_tok = usage.get("input_tokens", 0)
-            out_tok = usage.get("output_tokens", 0)
-            _stop_spinner()
-            _stream_print(state["renderer"].flush())
-            state["agent_active"] = False
-            state["timer"].stop()
-
-            elapsed = state["timer"].elapsed_str()
-            tokens = format_token_usage(in_tok, out_tok)
-            tool_count = state["tool_call_count"]
-            parts = [
-                colorize("✓", role_color(role)),
-                bold(name),
-                dim(elapsed),
-                dim(tokens),
-            ]
-            tool_info = dim(f"🔧 {tool_count} 次") if tool_count > 0 else ""
-            if tool_info:
-                parts.append(tool_info)
-            _block_print("  " + " · ".join(parts))
-            if summary and not state["text_rendered"]:
-                _block_print(dim("  摘要:"))
-                _block_print(render_markdown(summary).rstrip("\n"))
-
-        elif event_type == "agent.text":
-            text = payload.get("text", "")
-            is_final = payload.get("is_final", False)
-            _stop_spinner()
-            if text:
-                state["text_rendered"] = True
-                if is_final:
-                    _stream_print(state["renderer"].feed(text) + state["renderer"].flush())
-                else:
-                    _stream_print(state["renderer"].feed(text))
-
-        elif event_type == "agent.thinking":
-            text = payload.get("text", "")
-            if text:
-                _stop_spinner()
-                _stream_print(dim(text))
-
-        elif event_type == "error":
-            msg = payload.get("message", "")
-            _stop_spinner()
-            _block_print(
-                f"\n  {colorize('✗ ERROR', phase_color('error'))} {msg}")
-
-        elif event_type == "tool.call":
-            name = payload.get("name", "")
-            stage = payload.get("stage", "")
-            if stage == "running":
-                _stop_spinner()
-                state["tool_call_count"] += 1
-                state["total_tool_calls"] += 1
-                args = payload.get("args", {})
-                if isinstance(args, dict):
-                    # 过滤掉 result 键
-                    args = {k: v for k, v in args.items() if k != "result"}
-                args_dict = args if isinstance(args, dict) else None
-                num = state["tool_call_count"]
-                width = shutil.get_terminal_size((80, 24)).columns
-                line = truncate_ansi(
-                    format_tool_call_start(name, args_dict, num),
-                    max(20, width - 12))
-                if should_use_color():
-                    # 不换行打印，便于执行期间在同一行原地刷新耗时
-                    if not state["at_line_start"]:
-                        sys.stdout.write("\n")
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
-                    state["at_line_start"] = False
-                else:
-                    print(line, flush=True)
-                state["last_line_is_tool"] = True
-                state["tool_started_at"] = time.time()
-                if should_use_color():
-                    started_at = state["tool_started_at"]
-                    stop = {"stop": False}
-
-                    def _tick() -> None:
-                        try:
-                            while not stop["stop"]:
-                                elapsed = format_elapsed(
-                                    time.time() - started_at)
-                                tick_line = truncate_ansi(
-                                    line + dim(f" {elapsed}"),
-                                    max(20, width - 1))
-                                sys.stdout.write("\r\033[2K" + tick_line)
-                                sys.stdout.flush()
-                                time.sleep(0.1)
-                        except Exception:
-                            pass
-
-                    thread = threading.Thread(target=_tick, daemon=True)
-                    thread.start()
-                    state["tool_timer"] = {
-                        "stop": lambda: stop.__setitem__("stop", True),
-                        "thread": thread,
-                    }
-            elif stage == "completed":
-                success = payload.get("success", False)
-                elapsed = ""
-                if state["tool_started_at"]:
-                    elapsed = format_elapsed(time.time() - state["tool_started_at"])
-                    state["tool_started_at"] = 0.0
-                args = payload.get("args", {})
-                result = args.get("result", "") if isinstance(args, dict) else ""
-                summary = summarize_tool_result(result) if isinstance(result, str) else ""
-                width = shutil.get_terminal_size((80, 24)).columns
-                result_line = truncate_ansi(
-                    format_tool_call_result(
-                        name, bool(success), elapsed=elapsed, summary=summary),
-                    max(20, width - 1))
-                _finish_tool_line(result_line)
-
-        elif event_type == "files.changed":
-            _stop_spinner()
-            files = payload.get("files", [])
-            combined_diff = payload.get("combined_diff", "")
-            if files:
-                _block_print("")
-                _block_print(
-                    f"  {bold('文件变更')} {dim(f'· {len(files)} 个文件')}")
-                for f in files:
-                    path = f.get("path", "")
-                    action = f.get("action", "modify")
-                    _block_print(format_file_change(str(path), action))
-                _block_print("")
-            if combined_diff:
-                _block_print(format_diff(combined_diff))
-                _block_print("")
+        print(
+            json.dumps({"type": event_type, "payload": payload}, ensure_ascii=False),
+            flush=True,
+        )
+        if event_type == "approval.request" and approval_resolver is not None:
+            request_id = payload.get("request_id", "")
+            if not _stdin_is_tty():
+                approval_resolver(request_id, False)
+                await broadcast("approval.resolved", {
+                    "request_id": request_id,
+                    "approved": False,
+                    "reason": "non_interactive",
+                })
 
     return broadcast
 
@@ -346,17 +423,25 @@ def _list_sessions(config: AppConfig) -> int:
     return 0
 
 
+def _list_sessions_json(config: AppConfig) -> int:
+    """以 JSON 数组形式输出会话列表（供脚本消费）。"""
+    sessions = SessionStore(config.data_dir).list_sessions()
+    sessions.sort(key=lambda s: s.get("last_active_at", 0), reverse=True)
+    print(json.dumps(sessions, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
 # ─── 核心组件初始化 ───
 
 
-def _init_components(config: AppConfig):
-    """初始化单 agent 运行所需的核心组件，返回 (orchestrator, session_store)。"""
+def _init_components(config: AppConfig, *, quiet: bool = False):
+    """初始化单 agent 运行所需的核心组件，返回 (orchestrator, session_store, permission_managers)。"""
     global _INIT_CACHE
     if _INIT_CACHE is not None:
         return _INIT_CACHE
 
     def _step(msg: str) -> None:
-        print(f"  {dim(msg)}", flush=True)
+        print(f"  {dim(msg)}", file=sys.stderr if quiet else sys.stdout, flush=True)
 
     _step("正在初始化会话与角色配置...")
     llm_factory = LLMClientFactory(config)
@@ -376,7 +461,7 @@ def _init_components(config: AppConfig):
         llm_factory=llm_factory,
     )
 
-    _INIT_CACHE = (orchestrator, session_store)
+    _INIT_CACHE = (orchestrator, session_store, permission_managers)
     return _INIT_CACHE
 
 
@@ -413,6 +498,17 @@ async def _run_cli(args: argparse.Namespace) -> int:
     """CLI 主逻辑。"""
     config = AppConfig.load()
 
+    if args.json:
+        set_color_enabled(False)
+
+    if args.json and not args.task and not args.list_sessions:
+        print("  --json 需要配合任务描述或 --list-sessions 使用", file=sys.stderr)
+        return 2
+
+    # ── --list-sessions 模式（不需要 API key）──
+    if args.list_sessions:
+        return _list_sessions_json(config) if args.json else _list_sessions(config)
+
     if not config.api_key:
         print(
             f"  {colorize('✗ ERROR', phase_color('error'))} API key 未配置。"
@@ -420,10 +516,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-
-    # ── --list-sessions 模式 ──
-    if args.list_sessions:
-        return _list_sessions(config)
 
     # ── 交互模式 ──
     if not args.task:
@@ -438,6 +530,9 @@ async def _run_single_agent_message(
     work_dir: Path,
     yolo: bool,
     session: Session | None,
+    *,
+    broadcast_factory=_make_console_broadcast,
+    quiet: bool = False,
 ) -> Session:
     """用 main agent 直接处理一条消息（常规任务默认路径）。
 
@@ -447,8 +542,20 @@ async def _run_single_agent_message(
     """
     first_time = session is None
     if first_time:
-        print(f"  {dim('正在准备运行环境...')}")
-    orchestrator, session_store = _init_components(config)
+        print(
+            f"  {dim('正在准备运行环境...')}",
+            file=sys.stderr if quiet else sys.stdout,
+            flush=True,
+        )
+    orchestrator, session_store, permission_managers = _init_components(
+        config, quiet=quiet)
+
+    def _resolve_approval(request_id: str, approved: bool) -> bool:
+        """把终端审批结果交回当前会话的 PermissionManager。"""
+        for mgr in permission_managers.values():
+            if mgr.resolve(request_id, approved):
+                return True
+        return False
 
     if session is None:
         session = Session(
@@ -461,7 +568,7 @@ async def _run_single_agent_message(
             title="",
         )
 
-    broadcast = _make_console_broadcast()
+    broadcast = broadcast_factory(approval_resolver=_resolve_approval)
     try:
         await orchestrator.run_user_message(
             session=session, text=task_text, agent_id="main", broadcast=broadcast)
@@ -486,7 +593,10 @@ async def _run_single_agent_once(
         return 1
 
     session = await _run_single_agent_message(
-        config, args.task, work_dir, args.yolo, None)
+        config, args.task, work_dir, args.yolo, None,
+        broadcast_factory=_make_json_broadcast if args.json else _make_console_broadcast,
+        quiet=args.json,
+    )
     return 0 if session.phase in (Phase.READY, Phase.COMPLETED) else 1
 
 
@@ -584,7 +694,9 @@ def main() -> None:
             "  # 交互模式（任意目录输入 keke 唤起）\n"
             "  keke\n\n"
             "  # 调试模式\n"
-            "  python -m backend.cli \"任务\" -v\n"
+            "  python -m backend.cli \"任务\" -v\n\n"
+            "  # JSON Lines 事件流（供脚本/定时任务消费）\n"
+            "  python -m backend.cli \"任务\" --json\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -615,14 +727,23 @@ def main() -> None:
         help="禁用彩色输出（非 TTY 时自动禁用）",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="输出 JSON Lines 事件流到 stdout（提示与日志走 stderr）",
+    )
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="启用 DEBUG 级别日志（显示运行内部状态）",
     )
+    try:
+        pkg_ver = package_version("keke-teamwork")
+    except PackageNotFoundError:
+        pkg_ver = "0.4.0"
     parser.add_argument(
         "--version",
         action="version",
-        version="Keke Teamwork CLI v0.4",
+        version=f"Keke Teamwork CLI v{pkg_ver}",
     )
 
     args = parser.parse_args()

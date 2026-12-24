@@ -53,7 +53,7 @@ class Agent:
         self._model = model or llm._model
         self._temperature = temperature
         self._default_max_rounds = max_tool_rounds
-        # Agent identity — broadcast in callbacks so the frontend can
+        # Agent identity — carried in callbacks so consumers can
         # distinguish between different agents in multi-agent mode.
         self.agent_id = agent_id
         self.role = role

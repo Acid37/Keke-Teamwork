@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,10 +75,6 @@ class AppConfig:
     # ─── 多提供商（新架构）───
     providers: list[APIProvider] = field(default_factory=list)
     models: list[ModelInfo] = field(default_factory=list)
-
-    # ─── 服务器 ───
-    host: str = "127.0.0.1"
-    port: int = 8765
 
     # ─── 命令执行 ───
     console_timeout: int = 30
@@ -218,10 +213,6 @@ class AppConfig:
             self.main_model = v
         if v := os.getenv("CT_TITLE_MODEL"):
             self.title_model = v
-        if v := os.getenv("CT_HOST"):
-            self.host = v
-        if v := os.getenv("CT_PORT"):
-            self.port = int(v)
         if v := os.getenv("CT_CONSOLE_TIMEOUT"):
             self.console_timeout = int(v)
 
@@ -313,8 +304,6 @@ class AppConfig:
             "base_url": self.base_url,
             "main_model": self.main_model,
             "title_model": self.title_model,
-            "host": self.host,
-            "port": self.port,
             "console_timeout": self.console_timeout,
             "console_max_output": self.console_max_output,
             "max_parallel_researchers": self.max_parallel_researchers,
@@ -331,64 +320,3 @@ class AppConfig:
         if len(key) > 8:
             return key[:4] + "****" + key[-4:]
         return "****" if key else ""
-
-
-@dataclass
-class AppearanceConfig:
-    """Appearance configuration. Persisted to appearance.json with atomic write."""
-
-    mode: str = "dark"                  # dark / light / auto
-    theme_color: str = "#4a9eff"        # accent color hex
-    wallpaper: str | None = None        # wallpaper filename (in data_dir/wallpapers/)
-    wallpaper_blur: float = 10.0        # blur 0-30
-    wallpaper_opacity: float = 0.5      # opacity 0-1
-    font_size: int = 14                 # base font size 12-20
-    accent_preset: str = "blue"         # preset name or "custom"
-
-    @property
-    def config_file(self) -> Path:
-        data_dir = Path.home() / ".keke-teamwork"
-        return data_dir / "appearance.json"
-
-    @classmethod
-    def load(cls) -> AppearanceConfig:
-        """Load from JSON file. Returns defaults if file doesn't exist."""
-        config_path = cls().config_file
-        if not config_path.exists():
-            return cls()
-        try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            known = {f.name for f in cls.__dataclass_fields__.values()}
-            filtered = {k: v for k, v in data.items() if k in known}
-            return cls(**filtered)
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
-            logger.warning("Failed to load appearance config: %s", e)
-            return cls()
-
-    def save(self) -> None:
-        """Persist to JSON file with atomic write."""
-        config_path = self.config_file
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        data = asdict(self)
-        fd, tmp_path = tempfile.mkstemp(
-            dir=config_path.parent, suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, config_path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-
-    def update(self, **kwargs) -> None:
-        for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
-        self.save()
-
-    def to_dict(self) -> dict:
-        return asdict(self)
