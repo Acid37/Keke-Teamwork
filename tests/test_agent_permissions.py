@@ -268,8 +268,9 @@ class BuiltinAgentPermissionsTests(unittest.TestCase):
         self.assertEqual(agent_ids, ["main"])
         main = store.get_agent("main")
         # main 拥有全部内置工具
-        self.assertEqual(len(main.tools), 9)
+        self.assertEqual(len(main.tools), 10)
         self.assertIn("write_file", main.tools)
         self.assertIn("run_console", main.tools)
         self.assertIn("memory_search", main.tools)
+        self.assertIn("memory_reverify", main.tools)
         self.assertIn("memory_note", main.tools)

@@ -8,6 +8,8 @@
     claimed   Agent 自述或推断                          → provisional，可用但不冒充事实
 - 追加式 journal 同时充当记忆库与审计日志：不静默覆盖、不直接删除，
   冲突时新观测把旧条目标为 superseded，保留完整版本链。
+- 事实有保质期：超过 DEFAULT_MAX_AGE 未复核的 confirmed 条目不再默认注入，
+  由 Agent 用真实证据重验（confirmed / stale / contradicted），避免旧观测冒充现状。
 """
 
 from __future__ import annotations
@@ -24,13 +26,15 @@ from uuid import uuid4
 
 VALID_KINDS = frozenset({"fact", "decision", "procedure"})
 VALID_TRUST = frozenset({"observed", "derived", "claimed"})
-VALID_STATUS = frozenset({"confirmed", "provisional", "superseded"})
+VALID_STATUS = frozenset({"confirmed", "provisional", "superseded", "stale"})
+VALID_REVERIFY_OUTCOMES = frozenset({"confirmed", "stale", "contradicted"})
 
 MAX_BODY = 200
 MAX_SUBJECT = 120
 MAX_INJECT_CHARS = 1500
 DEFAULT_LIMIT = 8
 MAX_AUTO_ENTRIES = 20
+DEFAULT_MAX_AGE = 24 * 3600  # 24 小时未复核即需要重验
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_./:-]+", re.IGNORECASE)
 
@@ -49,6 +53,7 @@ class MemoryEntry:
     created_at: float
     supersedes: str = ""
     observations: int = 1
+    verified_at: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -56,7 +61,10 @@ class MemoryEntry:
     @classmethod
     def from_dict(cls, data: dict) -> MemoryEntry:
         known = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        entry = cls(**{k: v for k, v in data.items() if k in known})
+        if not entry.verified_at:
+            entry.verified_at = entry.created_at
+        return entry
 
 
 def _origin(source: str) -> str:
@@ -125,12 +133,13 @@ class MemoryStore:
             if op == "put" and isinstance(data, dict):
                 entry = MemoryEntry.from_dict(data)
                 entries[entry.id] = entry
-            elif op in ("supersede", "promote", "observe") and isinstance(data, dict):
+            elif op in ("supersede", "promote", "observe", "reverify") and isinstance(data, dict):
                 eid = data.get("id")
                 entry = entries.get(eid)
                 if entry is None:
                     continue
-                for key in ("status", "trust", "supersedes", "observations", "body", "source"):
+                for key in ("status", "trust", "supersedes", "observations",
+                            "body", "source", "verified_at"):
                     if key in data:
                         setattr(entry, key, data[key])
         return entries
@@ -179,21 +188,26 @@ class MemoryStore:
             if exact is not None:
                 if trust == "observed" and exact.trust != "observed":
                     self._append({"op": "promote", "entry": {
-                        "id": exact.id, "status": "confirmed", "trust": "observed"}})
+                        "id": exact.id, "status": "confirmed", "trust": "observed",
+                        "verified_at": now}})
                     exact.status = "confirmed"
                     exact.trust = "observed"
+                    exact.verified_at = now
                     return exact
                 distinct_origin = bool(source) and _origin(exact.source) != _origin(source)
                 if distinct_origin and source:
                     exact.observations += 1
                     if exact.trust == "claimed" and exact.observations >= 2:
                         self._append({"op": "promote", "entry": {
-                            "id": exact.id, "status": "confirmed", "trust": "derived"}})
+                            "id": exact.id, "status": "confirmed", "trust": "derived",
+                            "observations": exact.observations, "verified_at": now}})
                         exact.status = "confirmed"
                         exact.trust = "derived"
                     else:
                         self._append({"op": "observe", "entry": {
-                            "id": exact.id, "observations": exact.observations}})
+                            "id": exact.id, "observations": exact.observations,
+                            "verified_at": now}})
+                    exact.verified_at = now
                 return exact
 
             # 内容冲突：观测级直接取代旧条目；声称级不覆盖，留 provisional
@@ -219,20 +233,87 @@ class MemoryStore:
                 author=author,
                 created_at=now,
                 supersedes=conflict.id if (conflict and trust == "observed") else "",
+                verified_at=now,
             )
             self._append({"op": "put", "entry": entry.to_dict()})
+            return entry
+
+    # ── 重验 ──
+
+    @staticmethod
+    def is_stale(entry: MemoryEntry, now: float | None = None) -> bool:
+        """判断条目是否已失效或超过复核期限。"""
+        now = time.time() if now is None else now
+        return entry.status == "stale" or (
+            entry.status == "confirmed" and now - entry.verified_at > DEFAULT_MAX_AGE
+        )
+
+    def stale_entries(self, *, limit: int = 20) -> list[MemoryEntry]:
+        """列出待重验条目（已标 stale 或超期未复核），按最久未复核排序。"""
+        now = time.time()
+        items = [
+            e for e in self._replay().values()
+            if e.status != "superseded" and self.is_stale(e, now)
+        ]
+        return sorted(items, key=lambda e: e.verified_at)[:max(limit, 0)]
+
+    def reverify(self, entry_id: str, *, outcome: str, evidence: str = "",
+                 source: str = "", author: str = "agent") -> MemoryEntry | None:
+        """用真实证据复核一条记忆：confirmed 刷新时效，stale 待复核，contradicted 作废。"""
+        if outcome not in VALID_REVERIFY_OUTCOMES:
+            raise ValueError(f"未知重验结果: {outcome}")
+        evidence = (evidence or "").strip()[:MAX_BODY]
+        if outcome != "confirmed" and not evidence:
+            raise ValueError("标记 stale/contradicted 必须提供 evidence")
+        source = (source or "").strip()
+        with self._lock:
+            entries = self._replay()
+            entry = entries.get(entry_id)
+            if entry is None or entry.status in ("superseded", "stale"):
+                return None
+            now = time.time()
+            patch: dict = {"id": entry_id}
+            if outcome == "confirmed":
+                patch.update({"status": "confirmed", "verified_at": now})
+                distinct = bool(source) and _origin(entry.source) != _origin(source)
+                if distinct:
+                    entry.observations += 1
+                    patch["observations"] = entry.observations
+                    if entry.trust == "claimed":
+                        entry.trust = "derived"
+                        patch["trust"] = "derived"
+            elif outcome == "stale":
+                patch["status"] = "stale"
+            else:
+                patch["status"] = "superseded"
+            self._append({
+                "op": "reverify", "outcome": outcome, "evidence": evidence,
+                "source": source, "author": author, "entry": patch,
+            })
+            for key, value in patch.items():
+                if key != "id":
+                    setattr(entry, key, value)
             return entry
 
     # ── 检索 ──
 
     def search(self, query: str = "", *, scope: str | None = None,
-               include_provisional: bool = False, limit: int = DEFAULT_LIMIT,
-               max_chars: int = MAX_INJECT_CHARS) -> list[MemoryEntry]:
-        """硬过滤 scope/status，再按关键词相关性排序并受预算截断。"""
-        candidates = [
-            e for e in self._replay().values()
-            if e.status == "confirmed" or (include_provisional and e.status == "provisional")
-        ]
+               include_provisional: bool = False, include_stale: bool = False,
+               limit: int = DEFAULT_LIMIT, max_chars: int = MAX_INJECT_CHARS) -> list[MemoryEntry]:
+        """硬过滤 scope/status 与复核时效，再按关键词相关性排序并受预算截断。"""
+        now = time.time()
+        candidates: list[MemoryEntry] = []
+        for e in self._replay().values():
+            if e.status == "confirmed":
+                if self.is_stale(e, now) and not include_stale:
+                    continue
+                candidates.append(e)
+            elif e.status == "provisional":
+                if include_provisional:
+                    candidates.append(e)
+            elif e.status == "stale":
+                if include_stale:
+                    candidates.append(e)
         if scope:
             candidates = [e for e in candidates if e.scope == scope or e.scope == "global"]
 

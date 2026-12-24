@@ -39,10 +39,10 @@ def _memory_block(session: Session, memory_store: MemoryStore | None) -> str:
     entries = memory_store.search(query, max_chars=MAX_INJECT_CHARS)
     if not entries:
         return ""
-    lines = ["相关记忆（跨任务共享，按来源定信任与新旧排序；需要更多可用 memory_search）："]
+    lines = ["相关记忆（跨任务共享的未过期已确认事实；需要更多可用 memory_search / only_stale）："]
     for e in entries:
-        stamp = datetime.fromtimestamp(e.created_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        lines.append(f"- [{e.id}] ({e.trust}, scope={e.scope}, {stamp}) {e.subject}: {e.body}")
+        stamp = datetime.fromtimestamp(e.verified_at or e.created_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines.append(f"- [{e.id}] ({e.trust}, scope={e.scope}, 复核于 {stamp}) {e.subject}: {e.body}")
     lines.append("")
     return "\n".join(lines) + "\n"
 
@@ -53,11 +53,13 @@ def build_system_prompt(session: Session, agent_def: AgentDefinition | None = No
     context_block = _project_context_block(session)
     tools_block = _tools_block(agent_def)
     memory_block = _memory_block(session, memory_store)
+    has_reverify = bool(agent_def and "memory_reverify" in (agent_def.tools or []))
     return _ROLE_BASE_PROMPT.format(
         work_dir=session.work_dir,
         context_block=context_block,
         tools_block=tools_block,
         memory_block=memory_block,
+        reverify_hint=_REVERIFY_HINT if has_reverify else "",
     ) + _repo_map_block(session)
 
 
@@ -78,7 +80,14 @@ _ROLE_BASE_PROMPT = (
     "- 高危命令（如 rm -rf、git push --force、shutdown 等）默认被拒绝；"
     "遇到拒绝时不要反复重试同一命令，应改用低风险替代方案，或告知用户可用 --yolo 放行\n"
     "- 跨任务背景由共享记忆提供：需要时用 memory_search 查，重要结论或决策用 memory_note 记下\n"
+    "{reverify_hint}"
     "- 常规任务直接完成\n"
+)
+
+_REVERIFY_HINT = (
+    "- 共享记忆可能过时：涉及端口、服务、文件等当前状态时先用命令或文件核实；"
+    "发现与记忆不符用 memory_reverify 标 contradicted 并写新结论，核实仍成立用 confirmed 刷新时效；"
+    "找不到可靠证据时用 stale 标为待复核，不要凭猜测改写事实\n"
 )
 
 
@@ -96,6 +105,7 @@ def _tools_block(agent_def: AgentDefinition | None) -> str:
         "list_directory": "list_directory: 以树形结构列出目录内容",
         "memory_search": "memory_search: 检索跨任务共享记忆",
         "memory_note": "memory_note: 记录跨任务可复用的事实或决策",
+        "memory_reverify": "memory_reverify: 用实际核查证据重验共享记忆（刷新/标待复核/作废）",
     }
     lines = ["你可以使用以下工具："]
     for name in agent_def.tools:

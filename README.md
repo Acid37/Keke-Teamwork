@@ -60,7 +60,7 @@ keke --version
 
 - **工具**：`list_directory`、`find_files`、`grep_search`、`read_file`、`edit_file`、`write_file`、`run_console`、`memory_search`、`memory_note`
 - **编排**：单 `main` agent 直答，一条主链路完成所有任务
-- **共享记忆**：跨任务事实库，按来源定信任、追加式 journal 留审计与版本链，无需人工逐条确认
+- **共享记忆**：跨任务事实库，按来源定信任、按角色控写入、带证据重验与追加式审计版本链，无需人工逐条确认
 - **安全与产出**：命令风险分级（read_only / normal / dangerous）、`~/.keke-teamwork` 自保护目录、惰性产出账本（跨目录绝对路径清单与回滚）
 - **模型**：OpenAI 兼容（含 DeepSeek）、可选 Anthropic / Gemini；按 Agent 定义解析模型与上下文上限
 - **持久化**：会话、Agent 定义、配置与共享记忆保存在 `~/.keke-teamwork`
@@ -75,7 +75,20 @@ keke --version
 | `derived` 独立任务重复观测同一结论 | 自动升为 `confirmed` | 同一 `subject + scope` 出现两个不同任务的相同观测 |
 | `claimed` `memory_note` 写入 | `provisional` | 可查可用但不冒充事实，不覆盖已确认条目 |
 
-冲突时新观测把旧条目标为 `superseded` 并保留版本链，不静默覆盖、不直接删除。系统提示词会按当前任务检索已确认记忆注入（默认最多 8 条、1500 字）；Agent 也可用 `memory_search` 查更多、`memory_note` 记录重要结论。
+冲突时新观测把旧条目标为 `superseded` 并保留版本链，不静默覆盖、不直接删除。系统提示词会按当前任务检索未过期的已确认记忆注入（默认最多 8 条、1500 字）；Agent 也可用 `memory_search` 查更多、`memory_note` 记录结论。
+
+**重验**：已确认事实超过 24 小时未复核即不再默认注入，避免旧观测冒充现状。Agent 用 `memory_reverify` 附实际核查证据作出 `confirmed`（刷新时效）、`stale`（标待复核）或 `contradicted`（作废）结论；`memory_search(only_stale=true)` 可列出待重验条目。全部重验写入 journal 并保留证据。
+
+**角色写入边界**：在 `agents.json` 的 `permissions` 中声明：
+
+| 字段 | 作用 |
+|---|---|
+| `memory_write: none` | 只读角色，不能写记忆或重验 |
+| `memory_write: claimed` | 仅可写 `provisional` 声称级记忆（显式声明权限时的默认） |
+| `memory_write: observed` | 可用 `memory_reverify` 复核事实（`permissions` 为 `null` 的主 Agent 默认具备） |
+| `memory_scopes: ["host:hk"]` | 限制可写入的 scope 前缀 |
+
+记忆条目的 `author` 与 `source` 均绑定角色与任务，防止多 Agent 场景下猜测或自刷污染事实库。
 
 ## 命令风险策略
 

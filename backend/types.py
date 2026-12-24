@@ -155,6 +155,9 @@ class Session:
 
 # ─── Agent 权限 ───
 
+VALID_MEMORY_WRITE = frozenset({"none", "claimed", "observed"})
+
+
 @dataclass
 class AgentPermissions:
     """Per-agent 细粒度权限配置。
@@ -162,10 +165,17 @@ class AgentPermissions:
     每个 Agent 可在 agents.json 中声明自己的权限边界：
     - allowed_paths / denied_paths：文件类工具的路径约束
     - max_command_risk：shell 命令的风险预算
+    - memory_write：共享记忆写入级别
+        none     不能写记忆（只读审查角色）
+        claimed  仅可写声称级 provisional 记忆（默认，防猜测污染事实库）
+        observed 可复核记忆、写观测级事实（需具备真实观测能力）
+    - memory_scopes：允许写入的 scope 前缀白名单；None = 不限
     """
     allowed_paths: list[str] | None = None   # glob 模式，如 ["src/**", "tests/**"]；None = work_dir 内全部允许
     denied_paths: list[str] | None = None    # glob 模式，如 ["**/*.secret.*"]；None = 无额外拒绝
     max_command_risk: str = "dangerous"       # "read_only" | "normal" | "dangerous"；默认无风险限制（向后兼容）
+    memory_write: str = "claimed"
+    memory_scopes: list[str] | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -176,10 +186,15 @@ class AgentPermissions:
     def from_dict(cls, data: dict | None) -> AgentPermissions | None:
         if not data:
             return None
+        level = data.get("memory_write", "claimed")
+        if level not in VALID_MEMORY_WRITE:
+            level = "claimed"
         return cls(
             allowed_paths=data.get("allowed_paths"),
             denied_paths=data.get("denied_paths"),
             max_command_risk=data.get("max_command_risk", "dangerous"),
+            memory_write=level,
+            memory_scopes=data.get("memory_scopes"),
         )
 
 
@@ -201,6 +216,7 @@ class ToolContext:
     broadcast: Callable[..., Awaitable[None]] | None = None
     interrupt_check: Callable[[], bool] | None = None
     memory_store: Any = None  # MemoryStore | None（避免循环导入）
+    agent_id: str = ""        # 当前执行角色，用于记忆作者与写入边界
 
 
 # ─── Agent 定义 ───

@@ -149,7 +149,7 @@ class AgentOrchestrator:
             permission_mgr=permission_mgr,
             agent_permissions=agent_def.permissions if agent_def else None,
             broadcast=broadcast, interrupt_check=lambda: session.interrupt_requested,
-            memory_store=self._memory,
+            memory_store=self._memory, agent_id=aid,
         )
 
     def _create_agent(self, llm, agent_def, effective_model, session) -> Agent:

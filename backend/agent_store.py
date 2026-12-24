@@ -27,13 +27,13 @@ _DEFAULT_AGENTS: list[dict] = [
         "tools": [
             "read_file", "write_file", "edit_file",
             "run_console", "grep_search", "find_files", "list_directory",
-            "memory_search", "memory_note",
+            "memory_search", "memory_note", "memory_reverify",
         ],
         "max_tool_rounds": 50,
         "max_context": None,
         "color": "#4a9eff",
-        "description": "通用编程助手，拥有全部工具权限",
-        "permissions": None,  # None = 无额外限制（完全向后兼容）
+        "description": "通用编程助手，拥有全部工具权限与记忆重验权",
+        "permissions": None,  # None = 无额外限制（含记忆重验权，向后兼容）
     },
 ]
 
