@@ -1,8 +1,9 @@
-# 归档说明
+# 维护约定
 
-本项目已于 2026-08 归档，停止维护。
+本分支为纯 CLI 形态，不引入 Web 框架、前端或工作流引擎。
 
-不要尝试继续开发、修复 bug 或实现 `docs/路线图.md` 中列出的计划。
-前后端存在未同步、CLI 编排存在已知未修复缺陷，均不再处理。
-
-原定的多 Agent 协作能力已由 DeepSeek Harness 原生覆盖，此处仅作历史存档。
+- 入口：`backend/cli.py`（`keke` 命令），单 Agent 主链路在 `backend/orchestrator.py`
+- 展示逻辑统一放 `backend/cli_display.py`，不要在 `cli.py` 内拼 ANSI
+- 所有新增后端行为必须带不依赖真实 LLM/API 的单元测试
+- 不恢复 `frontend/`、`ws_server.py`、`backend/workflow/` 或 FastAPI / uvicorn 依赖
+- 详细约定见 `docs/编码规范.md`

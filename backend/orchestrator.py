@@ -19,7 +19,7 @@ from backend.context_builder import build_project_context
 from backend.delegate_runner import DelegateRunner
 from backend.model_resolver import ModelResolver
 from backend.prompt_builder import build_phase_prompt, build_system_prompt
-from backend.workflow.repo_map import build_repo_map
+from backend.repo_map import build_repo_map
 from backend.research_runner import ResearchRunner
 from backend.safety.file_staging import FileStagingArea
 from backend.safety.permission import PermissionManager
