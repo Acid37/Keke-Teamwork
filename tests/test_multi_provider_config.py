@@ -159,6 +159,16 @@ class AppConfigMultiProviderTests(TestCase):
         # api_key 脱敏
         self.assertIn("****", d["providers"][0]["api_key_masked"])
 
+    def test_default_work_dir_in_to_dict(self) -> None:
+        cfg = AppConfig(default_work_dir="/path/to/project")
+        self.assertEqual(cfg.to_dict()["default_work_dir"], "/path/to/project")
+
+    def test_default_work_dir_env_override(self) -> None:
+        cfg = AppConfig(default_work_dir="/from/file")
+        with patch.dict("os.environ", {"CT_WORK_DIR": "/from/env"}):
+            cfg._apply_env_overrides()
+        self.assertEqual(cfg.default_work_dir, "/from/env")
+
     def test_save_load_roundtrip(self) -> None:
         with TemporaryDirectory() as tmp:
             home = Path(tmp)

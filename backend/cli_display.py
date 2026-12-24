@@ -92,7 +92,7 @@ def should_use_color(stream: IO[str] | None = None) -> bool:
 
 
 def set_color_enabled(enabled: bool) -> None:
-    """强制设置彩色输出开关（用于测试或 --no-color 参数）。"""
+    """强制设置彩色输出开关（用于测试或 KEKE_NO_COLOR）。"""
     global _use_color
     _use_color = enabled
 

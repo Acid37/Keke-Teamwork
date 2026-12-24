@@ -24,27 +24,30 @@ pip install -e ".[all,test]"
 ## 用法
 
 ```bash
-# 单次任务
-keke "统计目录下的图片数量" --work-dir /path/to/project
+# 单次任务（默认当前工作目录）
+keke "统计目录下的图片数量"
+keke "修复 bug" -w /path/to/project
 
 # 放行高危命令（默认拒绝）
-keke "修复 bug" --work-dir . --yolo
+keke "修复 bug" --yolo
 
 # 交互模式（连续任务）
 keke
 
-# 会话管理
-keke --list-sessions
-keke --list-sessions --json
+# 列出会话
+keke list
+keke list --json
 
 # JSON Lines 事件流（供脚本 / 定时任务消费，stdout 仅输出事件）
 keke "任务" --json
 
-# 其他
-keke --no-color          # 禁用彩色输出（非 TTY 自动禁用）
-keke "任务" --verbose    # DEBUG 日志
+# 调试 / 彩色开关（环境变量）
+KEKE_VERBOSE=1 keke "任务"
+KEKE_NO_COLOR=1 keke "任务"
 keke --version
 ```
+
+工作目录优先级：`-w` > 配置 `default_work_dir` > 当前目录。
 
 也可直接运行 `python -m backend.cli ...`。
 
@@ -74,7 +77,7 @@ Agent 可通过 `permissions.max_command_risk` 收紧预算（如 `read_only` �
 
 `--json` 下 stdout 每行一个合法 JSON 对象 `{"type": "...", "payload": {...}}`，初始化提示与日志一律走 stderr。主要事件：`agent.started`、`agent.text`、`agent.thinking`、`agent.completed`、`tool.call`、`files.changed`、`error`。
 
-`--list-sessions --json` 直接输出会话数组，不需要配置 API Key。
+`keke list --json` 直接输出会话数组，不需要配置 API Key。
 
 ## 配置
 
@@ -88,6 +91,10 @@ Agent 可通过 `permissions.max_command_risk` 收紧预算（如 `read_only` �
 | `CT_MODEL` | 默认模型 |
 | `CT_TITLE_MODEL` | 会话标题模型 |
 | `CT_CONSOLE_TIMEOUT` | 命令输出超时（秒） |
+| `default_work_dir` | JSON 配置项：未传 `-w` 时的工作目录（支持 `~`） |
+| `CT_WORK_DIR` | 覆盖默认工作目录 |
+| `KEKE_NO_COLOR` | 设为 `1` 禁用彩色输出（非 TTY 自动禁用） |
+| `KEKE_VERBOSE` | 设为 `1` 开启 DEBUG 日志 |
 
 ## 测试
 

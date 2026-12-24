@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from argparse import Namespace
 
 import pytest
 
+import backend.cli as cli
 from backend.cli import (
     _list_sessions_json,
     _make_console_broadcast,
@@ -160,3 +163,63 @@ class TestJsonBroadcast:
         assert len(data) == 1
         assert data[0]["session_id"] == "s-1"
         assert data[0]["title"] == "测试会话"
+
+
+class TestCliArgs:
+    """收敛后的 CLI 参数与 /list 子命令。"""
+
+    @staticmethod
+    def _args(**overrides):
+        base = dict(task=None, work_dir=".", yolo=False, json=False)
+        base.update(overrides)
+        return Namespace(**base)
+
+    @staticmethod
+    def _load_config(monkeypatch, tmp_path):
+        config = AppConfig(data_dir=tmp_path)
+        monkeypatch.setattr(cli.AppConfig, "load", classmethod(lambda cls: config))
+        return config
+
+    @pytest.mark.asyncio
+    async def test_list_subcommand_json(self, monkeypatch, capsys, tmp_path):
+        config = self._load_config(monkeypatch, tmp_path)
+        store = SessionStore(config.data_dir)
+        store.save(Session(
+            id="s-1", work_dir=tmp_path, phase=Phase.READY,
+            yolo_mode=False, auto_review=True, solo_mode=True, title="测试会话",
+        ))
+        code = await cli._run_cli(self._args(task="list", json=True))
+        assert code == 0
+        assert json.loads(capsys.readouterr().out)[0]["session_id"] == "s-1"
+
+    @pytest.mark.asyncio
+    async def test_list_subcommand_plain(self, monkeypatch, capsys, tmp_path):
+        self._load_config(monkeypatch, tmp_path)
+        code = await cli._run_cli(self._args(task="list"))
+        assert code == 0
+        assert capsys.readouterr().out.strip() != ""
+
+    @pytest.mark.asyncio
+    async def test_json_without_task_returns_2(self, monkeypatch, capsys, tmp_path):
+        self._load_config(monkeypatch, tmp_path)
+        code = await cli._run_cli(self._args(json=True))
+        assert code == 2
+        assert "list" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flag", ["--list-sessions", "--no-color", "-v"])
+    def test_removed_flags_rejected(self, monkeypatch, flag):
+        monkeypatch.setattr(sys, "argv", ["keke", "任务", flag])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+
+    def test_resolve_work_dir_priority(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        default_dir = tmp_path / "default"
+        explicit_dir = tmp_path / "explicit"
+        default_dir.mkdir()
+        explicit_dir.mkdir()
+        cfg = AppConfig(default_work_dir=str(default_dir))
+        assert cli._resolve_work_dir(None, cfg) == default_dir.resolve()
+        assert cli._resolve_work_dir(str(explicit_dir), cfg) == explicit_dir.resolve()
+        assert cli._resolve_work_dir(None, AppConfig()) == tmp_path.resolve()

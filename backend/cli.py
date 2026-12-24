@@ -1,16 +1,13 @@
-"""CLI 入口——常规任务单 agent 直答，复杂任务由 main 内部委派。
+"""CLI 入口——单 Agent 命令行编码助手。
 
 用法::
 
-    # 常规任务：main agent 直答，复杂任务内部委派给专业 agent
-    python -m backend.cli "统计目录下的图片数量" --work-dir /path/to/project
-    python -m backend.cli "修复 bug" --work-dir . --yolo
-
-    # 列出会话
-    python -m backend.cli --list-sessions
-
-    # 交互模式：任意目录输入 keke 唤起，连续任务
-    keke
+    keke "统计目录下的图片数量"            # 默认当前目录
+    keke "修复 bug" -w /path/to/project     # 指定工作目录
+    keke "任务" --yolo                      # 放行高危命令
+    keke "任务" --json                      # JSON Lines 事件流
+    keke list                               # 列出会话
+    keke                                    # 交互模式（连续任务）
 
 会话状态会在每次交互后自动持久化。
 """
@@ -21,6 +18,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from importlib.metadata import PackageNotFoundError, version as package_version
 import shutil
 import sys
@@ -447,6 +445,12 @@ def _create_llm(config: AppConfig) -> LLMClient:
 # ─── 主逻辑 ───
 
 
+def _resolve_work_dir(explicit: str | None, config: AppConfig) -> Path:
+    """解析工作目录：显式 -w > 配置 default_work_dir > 当前目录。"""
+    raw = explicit or getattr(config, "default_work_dir", "") or "."
+    return Path(raw).expanduser().resolve()
+
+
 async def _run_cli(args: argparse.Namespace) -> int:
     """CLI 主逻辑。"""
     config = AppConfig.load()
@@ -454,12 +458,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if args.json:
         set_color_enabled(False)
 
-    if args.json and not args.task and not args.list_sessions:
-        print("  --json 需要配合任务描述或 --list-sessions 使用", file=sys.stderr)
+    if args.json and not args.task:
+        print("  --json 需要配合任务描述或 list 使用", file=sys.stderr)
         return 2
 
-    # ── --list-sessions 模式（不需要 API key）──
-    if args.list_sessions:
+    # ── list 子命令（不需要 API key；交互模式内仍用 /list）──
+    if args.task in ("list", "/list"):
         return _list_sessions_json(config) if args.json else _list_sessions(config)
 
     if not config.api_key:
@@ -525,13 +529,16 @@ async def _run_single_agent_once(
     args: argparse.Namespace, config: AppConfig,
 ) -> int:
     """单 agent 一次性任务（CLI 默认路径）。"""
-    work_dir = Path(args.work_dir).resolve()
-    if not work_dir.exists():
+    work_dir = _resolve_work_dir(args.work_dir, config)
+    if not work_dir.is_dir():
         print(
             f"  {colorize('✗', phase_color('error'))} 工作目录不存在: {work_dir}",
             file=sys.stderr,
         )
         return 1
+
+    if args.json:
+        print(f"  工作目录: {work_dir}", file=sys.stderr, flush=True)
 
     session = await _run_single_agent_message(
         config, args.task, work_dir, args.yolo, None,
@@ -545,9 +552,9 @@ async def _run_single_agent_once(
 
 INTERACTIVE_HELP = """\
 命令:
-  <任务描述>         常规任务：main agent 直答，复杂任务自动内部委派
+  <任务描述>         执行任务（单 Agent 直答）
   /workdir <路径>    切换工作目录（默认当前目录，支持 ~）
-  /yolo              切换 YOLO 模式（跳过命令审批）
+  /yolo              切换高危命令放行（默认拒绝）
   /list              列出会话
   /help              显示本帮助
   exit / quit / q   退出交互模式
@@ -557,10 +564,9 @@ INTERACTIVE_HELP = """\
 async def _run_interactive_cli(config: AppConfig) -> int:
     """交互式 REPL——`keke` 不带参数时进入，支持连续任务。
 
-    在任意目录运行 `keke` 即可唤起，直接输入任务描述由 main agent
-    处理（常规任务直答，复杂任务内部委派）。
+    在任意目录运行 `keke` 即可唤起，直接输入任务描述由单 Agent 处理。
     """
-    work_dir = Path.cwd()
+    work_dir = _resolve_work_dir(None, config)
     yolo = False
     session: Session | None = None
 
@@ -626,19 +632,12 @@ def main() -> None:
         description="Keke Teamwork CLI——单 Agent 命令行编码助手",
         epilog=(
             "示例:\n"
-            "  # 常规任务\n"
-            "  python -m backend.cli \"实现用户登录功能\" --work-dir /path/to/project\n"
-            "  # 放行高危命令\n"
-            "  python -m backend.cli \"修复 bug\" --work-dir . --yolo\n"
-            "  python -m backend.cli \"重构模块\" --work-dir .\n\n"
-            "  # 列出会话\n"
-            "  python -m backend.cli --list-sessions\n\n"
-            "  # 交互模式（任意目录输入 keke 唤起）\n"
-            "  keke\n\n"
-            "  # 调试模式\n"
-            "  python -m backend.cli \"任务\" -v\n\n"
-            "  # JSON Lines 事件流（供脚本/定时任务消费）\n"
-            "  python -m backend.cli \"任务\" --json\n"
+            "  keke \"实现用户登录功能\"                      # 默认当前目录\n"
+            "  keke \"修复 bug\" -w /path/to/project --yolo   # 指定目录 + 放行高危\n"
+            "  keke \"任务\" --json                           # JSON Lines 事件流\n"
+            "  keke list                                     # 列出会话\n"
+            "  keke                                          # 交互模式\n\n"
+            "环境变量: KEKE_NO_COLOR=1 禁用彩色；KEKE_VERBOSE=1 开启 DEBUG 日志\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -650,8 +649,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--work-dir", "-w",
-        default=".",
-        help="工作目录（默认当前目录）",
+        default=None,
+        help="工作目录（默认取配置 default_work_dir，否则当前目录）",
     )
     parser.add_argument(
         "--yolo",
@@ -659,24 +658,9 @@ def main() -> None:
         help="YOLO 模式——放行高危命令（默认拒绝，普通命令始终自动放行）",
     )
     parser.add_argument(
-        "--list-sessions",
-        action="store_true",
-        help="列出所有会话",
-    )
-    parser.add_argument(
-        "--no-color",
-        action="store_true",
-        help="禁用彩色输出（非 TTY 时自动禁用）",
-    )
-    parser.add_argument(
         "--json",
         action="store_true",
         help="输出 JSON Lines 事件流到 stdout（提示与日志走 stderr）",
-    )
-    parser.add_argument(
-        "--verbose", "-v",
-        action="store_true",
-        help="启用 DEBUG 级别日志（显示运行内部状态）",
     )
     try:
         pkg_ver = package_version("keke-teamwork")
@@ -690,12 +674,12 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    # 禁用彩色输出
-    if args.no_color:
+    # 禁用彩色输出（KEKE_NO_COLOR=1；非 TTY 时亦自动禁用）
+    if os.environ.get("KEKE_NO_COLOR"):
         set_color_enabled(False)
 
-    # 日志配置
-    log_level = logging.DEBUG if args.verbose else logging.WARNING
+    # 日志配置（KEKE_VERBOSE=1 开启 DEBUG）
+    log_level = logging.DEBUG if os.environ.get("KEKE_VERBOSE") else logging.WARNING
     logging.basicConfig(
         level=log_level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

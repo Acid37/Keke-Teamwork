@@ -89,6 +89,7 @@ class AppConfig:
 
     # ─── 路径 ───
     data_dir: Path = field(default_factory=lambda: Path.home() / ".keke-teamwork")
+    default_work_dir: str = ""           # 未传 -w 时使用的默认工作目录；空 = 当前目录
 
     # ─── 首次运行 ───
     setup_completed: bool = False
@@ -214,6 +215,8 @@ class AppConfig:
             self.title_model = v
         if v := os.getenv("CT_CONSOLE_TIMEOUT"):
             self.console_timeout = int(v)
+        if v := os.getenv("CT_WORK_DIR"):
+            self.default_work_dir = v
 
     def save(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -308,6 +311,7 @@ class AppConfig:
             "yolo_mode": self.yolo_mode,
             "auto_review": self.auto_review,
             "solo_mode": self.solo_mode,
+            "default_work_dir": self.default_work_dir,
             "providers": [p.to_dict(mask_key=True) for p in self.providers],
             "models": [m.to_dict() for m in self.models],
             "setup_completed": self.setup_completed,
