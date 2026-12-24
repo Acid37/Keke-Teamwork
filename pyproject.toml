@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "keke-teamwork"
 version = "0.4.0"
-description = "A local single-agent CLI coding assistant"
+description = "Dispatch-driven agent runtime with a shared, evidence-verified fact store"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
