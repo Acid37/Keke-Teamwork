@@ -31,6 +31,24 @@ _READ_ONLY_COMMANDS: frozenset[str] = frozenset({
     "grep", "rg", "find", "which", "where", "whereis",
     "python", "python3", "node",  # 仅 --version 时只读
     "npm",  # 仅 list/info 时只读
+    "ss",     # 列 socket 状态，无副作用
+    "curl",   # 仅无副作用的 GET/HEAD，具体参数在下方检查
+    "openssl",  # 仅 x509 -noout 读取证书，具体参数在下方检查
+})
+
+# 这几条命令可能带输出写盘/数据提交参数，需逐参数核验；
+# 也不允许与 shell 控制符串联（避免只判首命令而漏掉后半段副作用）。
+_PARAM_CHECKED_COMMANDS: frozenset[str] = frozenset({"curl", "openssl"})
+_SHELL_METACHARS = (";", "&&", "||", "|", ">", "<", "$(", "`")
+
+# curl 禁止的短选项（输出写盘、提交数据、指定方法、配置文件、cookie 写盘等）
+_CURL_UNSAFE_SHORT: frozenset[str] = frozenset("oOdFTXcK:")
+# curl 禁止的长选项前缀
+_CURL_UNSAFE_LONG: frozenset[str] = frozenset({
+    "--output", "--remote-name", "--remote-name-all", "--create-dirs",
+    "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode",
+    "--form", "--form-string", "--upload-file", "--request", "--config",
+    "--cookie-jar", "--next", "--trace", "--trace-ascii", "--trace-time",
 })
 
 # git 只读子命令
@@ -113,6 +131,41 @@ def _get_base_command(command: str) -> tuple[str, list[str]]:
     return tokens[0], tokens[1:]
 
 
+def _curl_is_read_only(args: list[str]) -> bool:
+    """curl 只有在纯 GET/HEAD、不写盘、不提交数据时才算只读。
+
+    -o /dev/null 是丢弃响应的标准探测写法，无写盘副作用，单独放行。
+    """
+    for i, arg in enumerate(args):
+        low = arg.lower()
+        if low.startswith("--"):
+            name, sep, value = low.partition("=")
+            if name in _CURL_UNSAFE_LONG:
+                if name == "--output" and sep and value == "/dev/null":
+                    continue
+                return False
+        elif arg.startswith("-") and len(arg) > 1:
+            # 短选项区分大小写：-f (--fail) 只读，-F (--form) 提交数据
+            for pos, ch in enumerate(arg[1:], start=1):
+                if ch == "o":
+                    rest = arg[1 + pos + 1:]
+                    if rest == "/dev/null":
+                        continue
+                    if not rest and i + 1 < len(args) and args[i + 1] == "/dev/null":
+                        continue
+                    return False
+                if ch in _CURL_UNSAFE_SHORT:
+                    return False
+    return True
+
+
+def _openssl_is_read_only(args: list[str]) -> bool:
+    """openssl 仅允许 x509 -noout 读取证书信息。"""
+    if not args or args[0].lower() != "x509":
+        return False
+    return "-noout" in args
+
+
 def classify_command(command: str) -> CommandRisk:
     """将 shell 命令分类为风险级别。
 
@@ -161,6 +214,15 @@ def classify_command(command: str) -> CommandRisk:
                     return CommandRisk.normal  # -c 会执行代码
                 return CommandRisk.read_only
             return CommandRisk.normal
+
+        # 参数受限的只读观测命令：先排除 shell 串联与写盘/提交参数
+        if base_lower in _PARAM_CHECKED_COMMANDS:
+            if any(tok in command for tok in _SHELL_METACHARS):
+                return CommandRisk.normal
+            if base_lower == "curl" and not _curl_is_read_only(args):
+                return CommandRisk.normal
+            if base_lower == "openssl" and not _openssl_is_read_only(args):
+                return CommandRisk.normal
 
         # echo、ls、cat 等——始终只读
         return CommandRisk.read_only

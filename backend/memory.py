@@ -269,8 +269,11 @@ class MemoryStore:
         with self._lock:
             entries = self._replay()
             entry = entries.get(entry_id)
-            if entry is None or entry.status in ("superseded", "stale"):
+            if entry is None or entry.status == "superseded":
                 return None
+            # stale 不是终态：复核后可恢复 confirmed，或作废为 superseded
+            if entry.status == "stale" and outcome == "stale":
+                return entry
             now = time.time()
             patch: dict = {"id": entry_id}
             if outcome == "confirmed":

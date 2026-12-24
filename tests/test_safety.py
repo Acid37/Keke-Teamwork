@@ -89,6 +89,45 @@ class CommandRiskTests(unittest.TestCase):
             CommandRisk.dangerous,
         )
 
+    def test_read_only_observation_commands(self) -> None:
+        """受限只读观测命令：纯 GET/HEAD、socket 状态、证书读取。"""
+        self.assertEqual(classify_command("ss -lntp"), CommandRisk.read_only)
+        self.assertEqual(classify_command("curl -sI https://keke.cuteacid.com/"), CommandRisk.read_only)
+        self.assertEqual(
+            classify_command("openssl x509 -noout -enddate -in /etc/ssl/cert.pem"),
+            CommandRisk.read_only,
+        )
+        # 状态码探测标准写法：丢弃响应到 /dev/null，无写盘副作用
+        self.assertEqual(
+            classify_command('curl -s -o /dev/null -w "%{http_code}" https://example.com'),
+            CommandRisk.read_only,
+        )
+        self.assertEqual(
+            classify_command("curl --output=/dev/null https://example.com"),
+            CommandRisk.read_only,
+        )
+
+    def test_curl_with_side_effects_is_not_read_only(self) -> None:
+        """curl 的输出写盘、提交数据、指定方法都不能算只读。"""
+        for cmd in (
+            "curl -s -o /tmp/x https://example.com",
+            "curl -o/dev/null/../tmp/x https://example.com",
+            "curl -O https://example.com/a.txt",
+            "curl -d 'a=1' https://example.com",
+            "curl -X POST https://example.com",
+            "curl --output=/tmp/x https://example.com",
+            "curl -sI https://example.com && touch /tmp/x",
+        ):
+            self.assertEqual(classify_command(cmd), CommandRisk.normal, cmd)
+
+    def test_openssl_write_subcommands_are_not_read_only(self) -> None:
+        """openssl 非 x509 -noout 读取一律不算只读。"""
+        for cmd in (
+            "openssl req -new -key a.key -out a.csr",
+            "openssl x509 -in a.pem -out b.der -outform DER",
+        ):
+            self.assertEqual(classify_command(cmd), CommandRisk.normal, cmd)
+
     def test_dangerous_chmod_777(self) -> None:
         self.assertEqual(classify_command("chmod 777 /etc"), CommandRisk.dangerous)
 

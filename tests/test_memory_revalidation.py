@@ -80,6 +80,36 @@ class MemoryRevalidationStoreTests(unittest.TestCase):
         self.assertEqual(len(self._store.search("网关", include_stale=True)), 1)
         self.assertEqual([x.id for x in self._store.stale_entries()], [e.id])
 
+    def test_stale_entry_can_be_archived_or_reconfirmed(self) -> None:
+        """stale 不是终态：可作废归档，也可凭证据恢复 confirmed。"""
+        e1 = self._store.put(subject="旧端口", body="8443", scope="host:hk",
+                             trust="observed", source="task:1")
+        e2 = self._store.put(subject="新端口", body="443", scope="host:hk",
+                             trust="observed", source="task:1")
+        self._store.reverify(e1.id, outcome="stale", evidence="临时不可达", source="task:2")
+        self._store.reverify(e2.id, outcome="stale", evidence="临时不可达", source="task:2")
+        self.assertEqual(len(self._store.stale_entries()), 2)
+
+        archived = self._store.reverify(
+            e1.id, outcome="contradicted", evidence="已被新条目取代，pid 已变化",
+            source="task:3", author="agent:main@3",
+        )
+        self.assertEqual(archived.status, "superseded")
+        self.assertEqual([x.id for x in self._store.stale_entries()], [e2.id])
+        # superseded 是终态，不能再改
+        self.assertIsNone(self._store.reverify(e1.id, outcome="confirmed", evidence="x"))
+
+        restored = self._store.reverify(
+            e2.id, outcome="confirmed", evidence="重新探测 443 返回 200",
+            source="task:3", author="agent:main@3",
+        )
+        self.assertEqual(restored.status, "confirmed")
+        self.assertIsNotNone(restored.verified_at)
+        self.assertEqual([x.id for x in self._store.search("端口")], [e2.id])
+        self.assertEqual(self._store.stale_entries(), [])
+        outcomes = [ev["outcome"] for ev in self._store.journal() if "outcome" in ev]
+        self.assertEqual(outcomes, ["stale", "stale", "contradicted", "confirmed"])
+
     def test_contradicted_entry_superseded_with_evidence(self) -> None:
         e = self._store.put(
             subject="网关端口", body="监听 8443", scope="host:hk",

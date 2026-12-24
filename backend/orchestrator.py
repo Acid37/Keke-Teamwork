@@ -81,9 +81,7 @@ class AgentOrchestrator:
             self._title_tasks.add(title_task)
             title_task.add_done_callback(self._title_tasks.discard)
 
-        # 解析 Agent
-        if session.solo_mode:
-            agent_id = "main"
+        # 解析 Agent（不再用 solo_mode 覆盖显式指定的角色）
         agent_def = self._resolve_agent(agent_id)
         if not agent_def:
             await broadcast("error", {"message": "No agent definitions available", "recoverable": True})
@@ -158,8 +156,7 @@ class AgentOrchestrator:
                      max_tool_rounds=agent_def.max_tool_rounds,
                      agent_id=agent_def.agent_id, role=agent_def.role, agent_name=agent_def.name)
         agent.tools = resolve_tools(agent_def.tools) if agent_def.tools else ALL_TOOLS
-        agent.system_prompt = agent_def.system_prompt if agent_def.system_prompt else build_system_prompt(
-            session, agent_def, self._memory)
+        agent.system_prompt = build_system_prompt(session, agent_def, self._memory)
         return agent
 
     async def _finalize_success(self, session, result, staging, broadcast, aid, aname, arole) -> None:

@@ -54,7 +54,9 @@ def build_system_prompt(session: Session, agent_def: AgentDefinition | None = No
     tools_block = _tools_block(agent_def)
     memory_block = _memory_block(session, memory_store)
     has_reverify = bool(agent_def and "memory_reverify" in (agent_def.tools or []))
+    role_prompt = (agent_def.system_prompt or "").strip() if agent_def else ""
     return _ROLE_BASE_PROMPT.format(
+        role_prompt=role_prompt or _DEFAULT_ROLE_PROMPT,
         work_dir=session.work_dir,
         context_block=context_block,
         tools_block=tools_block,
@@ -63,8 +65,10 @@ def build_system_prompt(session: Session, agent_def: AgentDefinition | None = No
     ) + _repo_map_block(session)
 
 
+_DEFAULT_ROLE_PROMPT = "你是一个乐于助人的编程助手，帮助用户完成软件开发任务。"
+
 _ROLE_BASE_PROMPT = (
-    "你是一个乐于助人的编程助手，帮助用户完成软件开发任务。\n"
+    "{role_prompt}\n"
     "\n"
     "{tools_block}"
     "{memory_block}"

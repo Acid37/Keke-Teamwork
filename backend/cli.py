@@ -524,10 +524,11 @@ async def _run_single_agent_message(
     yolo: bool,
     session: Session | None,
     *,
+    agent_id: str = "main",
     broadcast_factory=_make_console_broadcast,
     quiet: bool = False,
 ) -> Session:
-    """用 main agent 直接处理一条消息（单 Agent 默认路径）。"""
+    """用指定 agent 直接处理一条消息（默认 main）。"""
     first_time = session is None
     if first_time:
         print(
@@ -552,7 +553,7 @@ async def _run_single_agent_message(
     broadcast = broadcast_factory()
     try:
         await orchestrator.run_user_message(
-            session=session, text=task_text, agent_id="main", broadcast=broadcast)
+            session=session, text=task_text, agent_id=agent_id, broadcast=broadcast)
     finally:
         try:
             session_store.save(session)
@@ -608,10 +609,15 @@ async def _run_single_agent_once(
             return _make_json_broadcast()
         return _make_console_broadcast()
 
+    extra_kwargs = {
+        "broadcast_factory": _broadcast_factory,
+        "quiet": args.json or args.print_mode,
+    }
+    agent = getattr(args, "agent", None)
+    if agent:
+        extra_kwargs["agent_id"] = agent
     session = await _run_single_agent_message(
-        config, args.task, work_dir, args.yolo, session,
-        broadcast_factory=_broadcast_factory,
-        quiet=args.json or args.print_mode,
+        config, args.task, work_dir, args.yolo, session, **extra_kwargs
     )
     if args.print_mode:
         sys.stdout.write("".join(print_chunks))
@@ -708,6 +714,7 @@ def main() -> None:
             "  keke \"任务\" --json                           # JSON Lines 事件流\n"
             "  keke -p \"任务\"                               # 仅回最终答案，产出清单走 stderr\n"
             "  keke -p \"继续\" --session th-123               # 复用指定会话，保持上下文\n"
+            "  keke -p \"核对\" --agent auditor                # 用指定角色执行（如只读审查）\n"
             "  keke list                                     # 列出会话\n"
             "  keke                                          # 交互模式\n\n"
             "环境变量: KEKE_NO_COLOR=1 禁用彩色；KEKE_VERBOSE=1 开启 DEBUG 日志\n"
@@ -746,6 +753,12 @@ def main() -> None:
         default=None,
         metavar="ID",
         help="单次模式复用或新建指定 ID 的会话（保持多轮上下文）",
+    )
+    parser.add_argument(
+        "--agent",
+        default=None,
+        metavar="ID",
+        help="指定执行角色（agents.json 中的 agent_id，默认 main）",
     )
     try:
         pkg_ver = package_version("keke-teamwork")
