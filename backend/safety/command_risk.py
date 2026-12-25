@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterable
 from enum import Enum
 
 
@@ -165,11 +166,36 @@ def _openssl_is_read_only(args: list[str]) -> bool:
     return "-noout" in args
 
 
-def classify_command(command: str) -> CommandRisk:
+def _matches_extra_readonly(command: str, patterns: Iterable[str]) -> bool:
+    """配置化只读前缀匹配：要求命令 token 以配置项开头（可带后续参数）。
+
+    只列到子命令/参数前缀，例如 "systemctl is-active"，因此
+    "systemctl restart ..." 不会被误判为只读。
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern.strip():
+            continue
+        try:
+            prefix = shlex.split(pattern.strip(), posix=True)
+        except ValueError:
+            continue
+        if prefix and len(tokens) >= len(prefix) and tokens[:len(prefix)] == prefix:
+            return True
+    return False
+
+
+def classify_command(command: str, extra_readonly: Iterable[str] = ()) -> CommandRisk:
     """将 shell 命令分类为风险级别。
 
     参数：
         command: 完整的 shell 命令字符串。
+        extra_readonly: 配置中额外的只读命令前缀（仅作用于内置白名单之外）。
 
     返回：
         CommandRisk.read_only、CommandRisk.normal 或 CommandRisk.dangerous
@@ -227,6 +253,11 @@ def classify_command(command: str) -> CommandRisk:
                 return CommandRisk.normal
 
         # echo、ls、cat 等——始终只读
+        return CommandRisk.read_only
+
+    # 配置扩展：只作用于内置白名单之外的命令，且必须匹配到子命令/参数前缀，
+    # 避免把 `systemctl restart` 这类写操作误判为只读。
+    if _matches_extra_readonly(command, extra_readonly):
         return CommandRisk.read_only
 
     return CommandRisk.normal

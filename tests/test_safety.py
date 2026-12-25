@@ -402,5 +402,48 @@ class ToolPathFreedomIntegrationTests(unittest.TestCase):
             self.assertIn("hello world", msg)
 
 
+class ExtraReadonlyTests(unittest.TestCase):
+    """配置化的只读命令前缀：只放行只读子命令，不削弱既有守卫。"""
+
+    PATTERNS = ["systemctl is-active", "systemctl status", "df -h", "journalctl -n"]
+
+    def test_unknown_command_is_normal_without_config(self) -> None:
+        self.assertEqual(classify_command("systemctl is-active keke-remote"),
+                         CommandRisk.normal)
+
+    def test_configured_prefix_is_read_only(self) -> None:
+        for cmd in ("systemctl is-active keke-remote", "systemctl status keke-remote",
+                    "df -h", "journalctl -n 50"):
+            self.assertEqual(classify_command(cmd, self.PATTERNS),
+                             CommandRisk.read_only, cmd)
+
+    def test_write_subcommand_stays_normal(self) -> None:
+        for cmd in ("systemctl restart keke-remote", "systemctl stop keke-remote",
+                    "df", "journalctl -u keke-remote"):
+            self.assertNotEqual(classify_command(cmd, self.PATTERNS),
+                                CommandRisk.read_only, cmd)
+
+    def test_shell_chaining_still_denied(self) -> None:
+        self.assertNotEqual(classify_command("systemctl is-active x && touch /tmp/x",
+                                             self.PATTERNS), CommandRisk.read_only)
+        self.assertNotEqual(classify_command("df -h > /tmp/x", self.PATTERNS),
+                            CommandRisk.read_only)
+
+    def test_builtin_curl_checks_not_bypassed_by_config(self) -> None:
+        self.assertNotEqual(classify_command("curl -X POST https://example.com",
+                                             self.PATTERNS), CommandRisk.read_only)
+
+    def test_permission_manager_honours_config(self) -> None:
+        pm = PermissionManager(extra_readonly=self.PATTERNS)
+        self.assertEqual(pm.check("systemctl is-active keke-remote",
+                                  max_command_risk="read_only"), "allow")
+        self.assertEqual(pm.check("systemctl restart keke-remote",
+                                  max_command_risk="read_only"), "deny")
+
+    def test_default_permission_manager_unchanged(self) -> None:
+        self.assertEqual(PermissionManager().check("systemctl is-active x",
+                                                   max_command_risk="read_only"), "deny")
+
+
 if __name__ == "__main__":
     unittest.main()

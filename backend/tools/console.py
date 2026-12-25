@@ -1,5 +1,8 @@
 import asyncio
 import os
+from pathlib import Path
+
+from backend.safety.command_writes import extract_write_targets
 from backend.types import ToolResult
 from backend.tools.base import Tool, ToolCategory
 
@@ -39,6 +42,16 @@ class ConsoleTool(Tool):
                         ))
                 except Exception as e:
                     return (False, f"命令权限检查失败: {e}")
+
+            # 命令里明确的写入目标先纳入产出账本（惰性 baseline），
+            # 这样 shell 重定向/tee/curl -o 造成的文件变更会进入 files.changed 并可回滚。
+            staging = getattr(self._ctx, "staging", None)
+            if staging is not None:
+                for target in extract_write_targets(command):
+                    try:
+                        staging.observe_path(Path(target))
+                    except (OSError, ValueError):
+                        pass
 
             # Execute command
             try:

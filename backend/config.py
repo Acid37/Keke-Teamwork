@@ -79,6 +79,9 @@ class AppConfig:
     # ─── 命令执行 ───
     console_timeout: int = 30
     console_max_output: int = 200
+    # 额外的只读命令前缀（仅作用于内置白名单之外），须列到只读子命令，
+    # 如 ["systemctl is-active", "df -h"]；改配置即可，不必改源码。
+    readonly_commands: list[str] = field(default_factory=list)
 
     # ─── 研究 ───
 

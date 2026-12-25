@@ -14,8 +14,10 @@ class PermissionManager:
     - dangerous: 默认拒绝；YOLO 模式下放行
     """
 
-    def __init__(self, *, yolo_mode: bool = False):
+    def __init__(self, *, yolo_mode: bool = False, extra_readonly=()):
         self._yolo_mode = yolo_mode
+        # 配置化的额外只读命令前缀（AppConfig.readonly_commands）
+        self._extra_readonly = tuple(extra_readonly)
 
     def explain(self, command: str, max_command_risk: str = "dangerous") -> tuple[str, str]:
         """返回 (allow|deny, 说明)。
@@ -26,7 +28,7 @@ class PermissionManager:
         if not command.strip():
             return "deny", "命令为空，请提供非空命令"
 
-        risk = classify_command(command)
+        risk = classify_command(command, self._extra_readonly)
         risk_order = {"read_only": 0, "normal": 1, "dangerous": 2}
         budget = risk_order.get(max_command_risk, 1)
         cmd_risk = risk_order.get(risk.value, 1)

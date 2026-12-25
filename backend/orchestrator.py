@@ -99,7 +99,10 @@ class AgentOrchestrator:
 
         # 构建工具上下文
         staging = FileStagingArea(session.work_dir)
-        permission_mgr = PermissionManager(yolo_mode=session.yolo_mode)
+        permission_mgr = PermissionManager(
+            yolo_mode=session.yolo_mode,
+            extra_readonly=self._config.readonly_commands,
+        )
         self._permission_managers[session.id] = permission_mgr
         tool_context = self._build_tool_context(session, aid, staging, permission_mgr, broadcast, agent_def)
         broadcast_tool_call, broadcast_tool_result = make_tool_broadcasters(aid, arole, broadcast)

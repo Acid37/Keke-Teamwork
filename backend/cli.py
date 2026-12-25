@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -408,6 +409,44 @@ def _list_sessions_json(config: AppConfig) -> int:
     return 0
 
 
+def _list_memory(config: AppConfig, *, stale: bool = False, scope: str | None = None,
+                 limit: int = 50, as_json: bool = False) -> int:
+    """只读列出共享事实库（供人查看与脚本消费，不需要 API Key）。"""
+    from backend.memory import MemoryStore  # 延迟导入，避免 list 路径的额外开销
+
+    store = MemoryStore(config.data_dir)
+    entries = store.stale_entries(limit=limit) if stale else store.list_entries()
+    if scope:
+        entries = [e for e in entries if e.scope == scope or e.scope.startswith(scope)]
+    entries = entries[:max(limit, 0)]
+
+    def stamp(ts: float) -> str:
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ts else "-"
+
+    now = time.time()
+    rows = [{
+        "id": e.id, "subject": e.subject, "body": e.body,
+        "trust": e.trust, "status": e.status, "scope": e.scope,
+        "author": e.author, "source": e.source,
+        "created_at": stamp(e.created_at), "verified_at": stamp(e.verified_at),
+        "stale": store.is_stale(e, now),
+    } for e in entries]
+
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False), flush=True)
+        return 0
+    if not rows:
+        print("  （无记忆条目）")
+        return 0
+    print(f"共享事实库（{len(rows)} 条）:")
+    for r in rows:
+        flag = " [待重验]" if r["stale"] else ""
+        print(f"  [{r['id']}] {r['status']}/{r['trust']} scope={r['scope']}{flag} {r['created_at']}")
+        print(f"      {r['subject']}: {r['body']}")
+        print(f"      author={r['author']} · 复核={r['verified_at']}")
+    return 0
+
+
 # ─── 核心组件初始化 ───
 
 
@@ -498,9 +537,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
         print("  --session 仅允许字母、数字、下划线和连字符（1-64 字符）", file=sys.stderr)
         return 2
 
-    # ── list 子命令（不需要 API key；交互模式内仍用 /list）──
+    # ── 只读子命令（不需要 API key；交互模式内仍用 /list）──
     if args.task in ("list", "/list"):
         return _list_sessions_json(config) if args.json else _list_sessions(config)
+    if args.task in ("memory", "/memory"):
+        return _list_memory(config, stale=args.memory_stale, scope=args.memory_scope,
+                            limit=args.memory_limit, as_json=args.json)
 
     if not config.api_key:
         print(
@@ -716,6 +758,7 @@ def main() -> None:
             "  keke -p \"继续\" --session th-123               # 复用指定会话，保持上下文\n"
             "  keke -p \"核对\" --agent auditor                # 用指定角色执行（如只读审查）\n"
             "  keke list                                     # 列出会话\n"
+            "  keke memory [--stale] [--scope X] [--json]     # 只读查看共享事实库\n"
             "  keke                                          # 交互模式\n\n"
             "环境变量: KEKE_NO_COLOR=1 禁用彩色；KEKE_VERBOSE=1 开启 DEBUG 日志\n"
         ),
@@ -759,6 +802,18 @@ def main() -> None:
         default=None,
         metavar="ID",
         help="指定执行角色（agents.json 中的 agent_id，默认 main）",
+    )
+    parser.add_argument(
+        "--stale", dest="memory_stale", action="store_true",
+        help="仅 keke memory：只列出待重验条目",
+    )
+    parser.add_argument(
+        "--scope", dest="memory_scope", default=None, metavar="X",
+        help="仅 keke memory：按 scope 前缀过滤",
+    )
+    parser.add_argument(
+        "--limit", dest="memory_limit", type=int, default=50, metavar="N",
+        help="仅 keke memory：最多列出 N 条（默认 50）",
     )
     try:
         pkg_ver = package_version("keke-teamwork")
